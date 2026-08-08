@@ -1,5 +1,9 @@
-*.dll  binary
-*.ttf  binary
-*.png  binary
-*.lua  text eol=lf
-*.md   text eol=lf
+# Vendored third-party files are stored exactly as upstream ships them.
+# Do not let core.autocrlf or eol normalisation rewrite them.
+lib/mimgui/**   -text
+lib/fAwesome5.lua -text
+resource/**     -text
+
+*.dll binary
+*.ttf binary
+*.png binary

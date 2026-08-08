@@ -33,33 +33,48 @@ and the slider reads `No limit` instead of a number.
 
 ## Install
 
-1. Install [MoonLoader](https://blast.hk/moonloader/) and SAMPFUNCS.
-2. Copy `autofps.lua` into `moonloader/`.
-3. Copy `lib/akacross/cursor.lua` into `moonloader/lib/akacross/`.
-4. Make sure [mimgui](https://github.com/THE-FYP/mimgui) is in `moonloader/lib/mimgui/`.
-5. Optional, for the icons: `fAwesome5.lua` in `moonloader/lib/` and
-   `fa-solid-900.ttf` in `moonloader/resource/fonts/`. Without them the menu
-   drops the glyphs and keeps working.
+Grab the zip from [Releases](https://gitlab.com/akacross/autofps/-/releases) and
+extract it over your `moonloader/` folder. The archive is laid out to match, so
+every file lands where it belongs:
 
-Type `/afps` in game to open the settings window. Escape closes it.
+```
+moonloader/
+  autofps.lua
+  lib/
+    fAwesome5.lua
+    akacross/cursor.lua
+    mimgui/          (init, imgui, cdefs, dx9, win32, cimguidx9.dll)
+  resource/
+    fonts/fa-solid-900.ttf
+```
+
+You almost certainly already have `lib/mimgui/`. Skip it if you would rather keep
+your copy - see [THIRD-PARTY.md](THIRD-PARTY.md).
+
+Then type `/afps` in game to open the settings window. Escape closes it.
+
+**Requires** MoonLoader 0.26+ and SAMPFUNCS.
 
 ### Dependencies
 
-| Module | Required | Notes |
-| --- | --- | --- |
-| `moonloader` | yes | ships with MoonLoader (supplies the `VK_*` constants) |
-| `ffi`, `bit` | yes | LuaJIT built-ins |
-| `memory` | yes | ships with MoonLoader |
-| `mimgui` | yes | the menu |
-| `windows.message` | yes | ships with MoonLoader |
-| `encoding` | yes | ships with MoonLoader |
-| `akacross.cursor` | yes | included in this repo under `lib/` |
-| `fAwesome5` | no | icons only; the menu degrades cleanly without it |
+| Module | Required | Bundled | Notes |
+| --- | --- | --- | --- |
+| `mimgui` | yes | yes | the menu |
+| `akacross.cursor` | yes | yes | cursor / input / player-lock owner |
+| `fAwesome5` + `fa-solid-900.ttf` | no | yes | icons only; the menu degrades cleanly without them |
+| `moonloader` | yes | no | ships with MoonLoader (supplies the `VK_*` constants) |
+| `memory` | yes | no | ships with MoonLoader |
+| `windows.message` | yes | no | ships with MoonLoader |
+| `encoding` | yes | no | ships with MoonLoader |
+| `ffi`, `bit` | yes | no | LuaJIT built-ins |
 
-Every one is loaded through a guarded `require`. A missing *required* module
-aborts the script with one readable line in chat instead of failing somewhere
-far from the cause, and nothing below that point registers a hook, an `OnFrame`
-or a chat command.
+Nothing that ships with MoonLoader is bundled - overwriting those with a copy
+from one machine could downgrade an otherwise working install.
+
+Every module is loaded through a guarded `require`. A missing *required* one
+aborts the script with one readable line in chat instead of failing somewhere far
+from the cause, and nothing below that point registers a hook, an `OnFrame` or a
+chat command.
 
 ## Settings
 
@@ -99,6 +114,8 @@ limiter switches itself off if no high-resolution timer is available.
   patch.
 - [docs/configuration.md](docs/configuration.md) - the config file, every key,
   and what happens when it is broken.
+- [THIRD-PARTY.md](THIRD-PARTY.md) - what is bundled, from where, under which
+  license.
 
 ## Compatibility
 
@@ -128,4 +145,5 @@ SA-MP's stock pacing comes back.
 
 ## License
 
-GPL-3.0. See [LICENSE](LICENSE).
+Auto FPS is GPL-3.0, see [LICENSE](LICENSE). Bundled third-party components keep
+their own licenses - [THIRD-PARTY.md](THIRD-PARTY.md).

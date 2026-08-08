@@ -1,0 +1,5 @@
+*.dll  binary
+*.ttf  binary
+*.png  binary
+*.lua  text eol=lf
+*.md   text eol=lf

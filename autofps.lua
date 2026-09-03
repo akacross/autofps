@@ -1,6 +1,6 @@
 script_name("autofps")
 script_description("Per-activity FPS limiter: separate caps for on foot, driving, flying, boating, swimming and aiming.")
-script_version("0.3.0")
+script_version("0.5.0")
 script_authors("akacross")
 script_url("https://akacross.net/")
 
@@ -12,73 +12,79 @@ local scriptName    = thisScriptRef.name
 local scriptVersion = thisScriptRef.version
 local shortName     = "afps"
 
+-- Exit gate. Set true in onScriptTerminate so the OnFrame draw callback stops
+-- before the D3D teardown. docs/CRASH_ANALYSIS.md step 0 (the #7/#8/#9 family):
+-- the fault fires on a plain /q quit, drawing into a device that is being
+-- released, so a renderer that keeps running through teardown is the exposure.
+-- carbCrosshair.lua:824 is the reference implementation.
+local terminating = false
+
 -- ---------------------------------------------------------------------------
 -- Dependencies
 -- ---------------------------------------------------------------------------
 -- Every module is pcall'd, and a missing *required* one aborts the script with
--- one readable line instead of letting the first `encoding.default = ...` or
--- `wm.WM_KEYDOWN` blow up somewhere far from the cause.
+-- one readable line instead of letting the first field access on a nil module
+-- blow up somewhere far from the cause.
 --
 -- 'moonloader' is loaded purely for its side effect: it copies the VK_* virtual
--- key constants into _G (lib/moonloader.lua), which is where the bare VK_ESCAPE
--- used by onWindowMessage comes from.
-local dependencies = {
-    {name = 'moonloader',        var = 'moonloader', required = true},
-    {name = 'ffi',               var = 'ffi',        required = true},
-    {name = 'memory',            var = 'memory',     required = true},
-    {name = 'bit',               var = 'bit',        required = true},
-    {name = 'mimgui',            var = 'imgui',      required = true},
-    {name = 'windows.message',   var = 'wm',         required = true},
-    {name = 'encoding',          var = 'encoding',   required = true},
-    {name = 'akacross.cursor',   var = 'cursorM',    required = true},
-    {name = 'fAwesome5',         var = 'fa',         required = false},
+-- key constants into _G (lib/moonloader.lua).
+--
+-- `windows.message` and `encoding` are NOT here any more: the first was only
+-- ever read by the hand-rolled Escape handler that akacross.window replaced,
+-- and the second only by a `u8` that nothing called once the window title
+-- stopped being rebuilt per mode.
+local DEPENDENCIES = {
+    {name = 'moonloader',        var = 'moonloader'},
+    {name = 'ffi',               var = 'ffi'},
+    {name = 'memory',            var = 'memory'},
+    {name = 'bit',               var = 'bit'},
+    {name = 'mimgui',            var = 'imgui'},
+    {name = 'akacross.cursor',   var = 'cursorM'},
+    {name = 'akacross.style',    var = 'styleM'},
+    {name = 'akacross.window',   var = 'windowM'},
+    {name = 'akacross.scale',    var = 'scaleM'},
+    {name = 'fAwesome5',         var = 'fa', required = false},
 }
 
-local modules, loadedNames, failedNames, missingRequired = {}, {}, {}, {}
-for _, dep in ipairs(dependencies) do
-    local ok, result = pcall(require, dep.name)
-    if ok and result then
-        modules[dep.var] = result
-        loadedNames[#loadedNames + 1] = dep.name
-    else
-        failedNames[#failedNames + 1] = ("%s (%s)"):format(dep.name, tostring(result))
-        if dep.required then
-            missingRequired[#missingRequired + 1] = dep.name
+-- akacross.deps (docs/SHARED_RUNTIME.md) is the loader shared by the akacross
+-- scripts, and it is strictly OPTIONAL: deleting lib/akacross/deps.lua must
+-- never stop a script from loading. When it is absent the manifest above is
+-- resolved by the plain loop below, which is what this script did before deps
+-- existed - same required/optional split, same abort, just no shared reporting.
+local modules, depReport
+local okDeps, deps = pcall(require, 'akacross.deps')
+if okDeps and type(deps) == 'table' and deps.load then
+    modules, depReport = deps.load(DEPENDENCIES, {label = shortName:upper()})
+else
+    modules, depReport = {}, {ok = true, missing = {}}
+    for _, dep in ipairs(DEPENDENCIES) do
+        local ok, result = pcall(require, dep.name)
+        if ok and result then
+            modules[dep.var] = result
+        elseif dep.required ~= false then
+            depReport.ok = false
+            depReport.missing[#depReport.missing + 1] = dep.name
         end
     end
+    if not depReport.ok then
+        print(("[%s] cannot start - missing required module(s): %s")
+            :format(shortName:upper(), table.concat(depReport.missing, ", ")))
+    end
 end
+
+-- Abort cleanly: nothing below this point runs, so no hook, no OnFrame and no
+-- chat command is ever registered from a half-initialised script.
+if not depReport.ok then return end
 
 local ffi      = modules.ffi
 local memory   = modules.memory
 local bit      = modules.bit
 local imgui    = modules.imgui
-local wm       = modules.wm
-local encoding = modules.encoding
 local cursorM  = modules.cursorM
+local styleM   = modules.styleM
+local windowM  = modules.windowM
+local scaleM   = modules.scaleM
 local fa       = modules.fa
-
-print(("Loaded modules: %s"):format(#loadedNames > 0 and table.concat(loadedNames, ", ") or "none"))
-if #failedNames > 0 then
-    print(("Failed to load modules: %s"):format(table.concat(failedNames, ", ")))
-end
-
--- Abort cleanly: nothing below this point runs, so no hook, no OnFrame and no
--- chat command is ever registered from a half-initialised script.
-if #missingRequired > 0 then
-    local fatal = ("[%s] cannot start - missing required module(s): %s")
-        :format(shortName:upper(), table.concat(missingRequired, ", "))
-    print(fatal)
-    function main()
-        if isSampLoaded() then
-            while not isSampAvailable() do wait(100) end
-            sampAddChatMessage(fatal, 0xAA3333)
-        end
-    end
-    do return end
-end
-
-encoding.default = 'CP1251'
-local u8 = encoding.UTF8
 
 -- ---------------------------------------------------------------------------
 -- Paths, colours, constants
@@ -274,6 +280,7 @@ local function applyLimit(fps)
 end
 
 function onD3DPresent()
+    if terminating then return end
     local frameMs = targetFrameMs
     if not frameMs then return end
 
@@ -949,6 +956,11 @@ local defaults = {
         pos = {x = resX / 2, y = resY / 2},
     },
     limits = {
+        -- 501 is above the default maxFPS of 500, i.e. the slider's "No limit"
+        -- position. Getting into a vehicle is a second or two and it is the one
+        -- moment where the extra frames actually buy something, so it starts
+        -- uncapped; one drag turns that into a number like any other mode.
+        entering  = 501,
         ped       = 100,
         pedint    = 120,
         veh       = 70,
@@ -1089,6 +1101,7 @@ local MOTO_MODELS = {[461] = true, [462] = true, [463] = true, [468] = true, [52
 local BIKE_MODELS = {[481] = true, [509] = true, [510] = true}
 
 local modeNames = {
+    entering  = "Entering a Vehicle",
     ped       = "On Foot (exterior)",
     pedint    = "On Foot (interior)",
     snipergun = "Sniper Gun",
@@ -1103,6 +1116,7 @@ local modeNames = {
 }
 
 local sliderDefs = {
+    {limitKey = "entering",   id = "##entering"},
     {limitKey = "ped",        id = "##Onfoot"},
     {limitKey = "pedint",     id = "##Onfootint"},
     {limitKey = "veh",        id = "##in cars"},
@@ -1142,6 +1156,12 @@ end
 -- isCharOnFoot/isCharSwimming/getCurrentCharWeapon, and getModeName() ran the
 -- entire set a second time every rendered frame purely to build a window title.
 local function detectMode(ped)
+    -- 09DE is true for the whole get-in animation, and it is checked first on
+    -- purpose: partway through it the ped already reads as being in the car, so
+    -- anything below would claim the frame and the entry cap would only ever
+    -- apply for the handful of frames before that flips.
+    if isCharGettingInToACar(ped) then return "entering" end
+
     if isCharInAnyHeli(ped)  then return "heli"  end
     if isCharInAnyPlane(ped) then return "plane" end
     if isCharInAnyBoat(ped)  then return "boat"  end
@@ -1209,9 +1229,18 @@ end
 -- ---------------------------------------------------------------------------
 local new = imgui.new
 
--- The window is NoResize, so this size is also the drag hit box that
--- handleWindowDragging tests against. The two must not drift apart.
-local WINDOW_W, WINDOW_H = 470, 646
+--[[
+    Design size. NoResize, and the registry's sizer scales it by the resolution
+    factor and clamps it to the screen - so this is the 1080p size rather than a
+    pixel count that has to be right on every display. (It is no longer a drag
+    hit box either: akacross.window derives that from the window itself.)
+
+    624 was measured against this mod's OWN padding and item spacing. Moving to
+    akacross.style changed both slightly, which pushed the hint line under the
+    bottom edge - and with NoScrollbar set, "under the edge" means invisible
+    rather than reachable. Re-measured at 648.
+]]
+local WINDOW_W, WINDOW_H = 470, 648
 
 local menu = {
     initialized = new.bool(false),
@@ -1236,8 +1265,6 @@ for _, def in ipairs(sliderDefs) do
     ui.limits[def.limitKey] = new.int(defaults.limits[def.limitKey])
 end
 
-local windowPos = imgui.ImVec2(defaults.window.pos.x, defaults.window.pos.y)
-
 local function syncUiFromConfig()
     ui.enable[0] = autofps.settings.enable
     ui.lowCpu[0] = autofps.settings.lowCpu
@@ -1245,132 +1272,56 @@ local function syncUiFromConfig()
     for _, def in ipairs(sliderDefs) do
         ui.limits[def.limitKey][0] = autofps.limits[def.limitKey]
     end
-    windowPos.x = autofps.window.pos.x
-    windowPos.y = autofps.window.pos.y
     lowCpuMode = autofps.settings.lowCpu
 end
-
-local escapePressed = false
 
 -- ---------------------------------------------------------------------------
 -- Theme
 -- ---------------------------------------------------------------------------
--- Every colour and metric below is pushed immediately before Begin() and popped
--- immediately after End(), which is why pushStyle/popStyle sit OUTSIDE the pcall
--- guarding the window body. An error mid-draw must never leave entries on
--- ImGui's style stack: that stack is global, so one unbalanced push corrupts
--- every other script's windows for the rest of the session, not just this one.
---
--- The body pushes nothing either. The header card, the section rules and the
--- active-row highlight are painted onto the window draw list rather than with
--- PushStyleColor, so there is no unwinding inside the guarded region at all.
-local function vec4(hex, alpha)
-    return imgui.ImVec4(bit.band(bit.rshift(hex, 16), 0xFF) / 255,
-                        bit.band(bit.rshift(hex,  8), 0xFF) / 255,
-                        bit.band(hex, 0xFF) / 255,
-                        alpha or 1.0)
-end
+--[[
+    THE THEME IS akacross.style's NOW, AND THIS FILE NO LONGER CARRIES ONE.
 
--- Draw-list colours are packed 0xAABBGGRR, not 0xAARRGGBB.
-local function abgr(hex, alpha)
-    local r = bit.band(bit.rshift(hex, 16), 0xFF)
-    local g = bit.band(bit.rshift(hex,  8), 0xFF)
-    local b = bit.band(hex, 0xFF)
-    local a = math.floor((alpha or 1.0) * 255 + 0.5)
-    return bit.bor(bit.lshift(a, 24), bit.lshift(b, 16), bit.lshift(g, 8), r)
-end
+    What used to be here: a 0x12161D..0x3ACFDE palette, a 29-entry STYLE_COLORS
+    table, ten StyleVar floats, five StyleVar vec2s, and a pushStyle/popStyle
+    pair wrapped around Begin/End with a hand-counted pop. About 110 lines, and
+    every one of them a second copy of a decision lib/akacross/style.lua had
+    already made - this mod was simply the one the others were matched TO, so
+    the copy was the ORIGINAL rather than a fork. That is still two things to
+    keep in step.
 
-local BG        = 0x12161D   -- window
-local PANEL     = 0x1A2029   -- title bar, header card
-local FRAME     = 0x232B36   -- slider and input troughs
-local FRAME_HOV = 0x2C3644
-local FRAME_ACT = 0x35414F
-local BORDER    = 0x2B3441
-local TEXT      = 0xD7DFE9
-local TEXT_DIM  = 0x76889C
-local ACCENT    = 0x3ACFDE   -- one accent, for anything live or active
-local ACCENT_LO = 0x1C6E78
+    apply() writes the LIVE ImGui style rather than pushing, so there is no
+    stack to unbalance and the pcall around the window body no longer has to be
+    threaded between a push and a pop. Per Lua state, so it restyles only what
+    this script draws.
 
--- The only colour the body passes explicitly; everything else it draws comes
--- from the pushed style (Text / TextDisabled) or from the draw-list constants.
-local COL_ACCENT_TEXT = vec4(ACCENT)
+    The accent is the argument. Everything else - the greys, the rounding, the
+    padding, the frame heights - is shared, which is the entire point: autofps
+    stops being a look that the others chase and becomes one of them.
 
-local COL_CARD = abgr(PANEL)
-local COL_EDGE = abgr(ACCENT)
-local COL_ROW  = abgr(ACCENT, 0.10)
-local COL_RULE = abgr(BORDER)
+    TWO accents, not one. apply() splits the role: the bright colour marks what
+    is LIVE (check marks, slider grabs, the section headings) and the dim one is
+    the resting FILL behind the large areas (headers, hovers, borders,
+    separators, selection). Handed only the first, apply() feeds it to both, and
+    every one of those large areas comes out as solid cyan. This mod is where
+    the two-colour palette came from - #1C6E78 is its own resting fill - so
+    passing one argument was the last mod in the folder getting its own look
+    wrong.
+]]
+local ACCENT = {0x3A / 255, 0xCF / 255, 0xDE / 255}          -- #3ACFDE
+local ACCENT_DIM = {0x1C / 255, 0x6E / 255, 0x78 / 255}      -- the resting fill, #1C6E78
+local TITLEBAR_FILL = imgui.ImVec4(0x1A / 255, 0x20 / 255, 0x29 / 255, 1.0)  -- #1A2029
 
-local STYLE_COLORS = {
-    {imgui.Col.Text,                 vec4(TEXT)},
-    {imgui.Col.TextDisabled,         vec4(TEXT_DIM)},
-    {imgui.Col.WindowBg,             vec4(BG, 0.97)},
-    {imgui.Col.ChildBg,              vec4(PANEL)},
-    {imgui.Col.PopupBg,              vec4(PANEL, 0.98)},
-    {imgui.Col.Border,               vec4(BORDER)},
-    {imgui.Col.BorderShadow,         vec4(0x000000, 0.0)},
-    {imgui.Col.FrameBg,              vec4(FRAME)},
-    {imgui.Col.FrameBgHovered,       vec4(FRAME_HOV)},
-    {imgui.Col.FrameBgActive,        vec4(FRAME_ACT)},
-    {imgui.Col.TitleBg,              vec4(PANEL)},
-    {imgui.Col.TitleBgActive,        vec4(PANEL)},
-    {imgui.Col.TitleBgCollapsed,     vec4(PANEL, 0.80)},
-    {imgui.Col.ScrollbarBg,          vec4(BG, 0.0)},
-    {imgui.Col.ScrollbarGrab,        vec4(FRAME_HOV)},
-    {imgui.Col.ScrollbarGrabHovered, vec4(FRAME_ACT)},
-    {imgui.Col.ScrollbarGrabActive,  vec4(ACCENT_LO)},
-    {imgui.Col.CheckMark,            vec4(ACCENT)},
-    {imgui.Col.SliderGrab,           vec4(ACCENT_LO)},
-    {imgui.Col.SliderGrabActive,     vec4(ACCENT)},
-    {imgui.Col.Button,               vec4(FRAME)},
-    {imgui.Col.ButtonHovered,        vec4(ACCENT_LO)},
-    {imgui.Col.ButtonActive,         vec4(ACCENT)},
-    {imgui.Col.Header,               vec4(ACCENT_LO, 0.55)},
-    {imgui.Col.HeaderHovered,        vec4(ACCENT_LO, 0.75)},
-    {imgui.Col.HeaderActive,         vec4(ACCENT, 0.65)},
-    {imgui.Col.Separator,            vec4(BORDER)},
-    {imgui.Col.SeparatorHovered,     vec4(ACCENT_LO)},
-    {imgui.Col.SeparatorActive,      vec4(ACCENT)},
-}
+--[[
+    The one colour the shared theme has no equivalent for: the fill behind the
+    row whose mode is live right now. It is not a widget colour, it is a
+    highlight painted straight onto the draw list, so it stays here - derived
+    from the accent above rather than written as a second literal.
 
-local STYLE_VARS_F = {
-    {imgui.StyleVar.WindowRounding,    8},
-    {imgui.StyleVar.WindowBorderSize,  1},
-    {imgui.StyleVar.ChildRounding,     6},
-    {imgui.StyleVar.PopupRounding,     6},
-    {imgui.StyleVar.FrameRounding,     4},
-    {imgui.StyleVar.FrameBorderSize,   1},
-    {imgui.StyleVar.GrabRounding,      3},
-    {imgui.StyleVar.GrabMinSize,       11},
-    {imgui.StyleVar.ScrollbarRounding, 4},
-    {imgui.StyleVar.ScrollbarSize,     11},
-}
-
-local STYLE_VARS_V = {
-    {imgui.StyleVar.WindowPadding,    imgui.ImVec2(14, 12)},
-    {imgui.StyleVar.FramePadding,     imgui.ImVec2(8, 4)},
-    {imgui.StyleVar.ItemSpacing,      imgui.ImVec2(8, 7)},
-    {imgui.StyleVar.ItemInnerSpacing, imgui.ImVec2(7, 5)},
-    {imgui.StyleVar.WindowTitleAlign, imgui.ImVec2(0.5, 0.5)},
-}
-
-local STYLE_VAR_COUNT = #STYLE_VARS_F + #STYLE_VARS_V
-
-local function pushStyle()
-    for i = 1, #STYLE_COLORS do
-        imgui.PushStyleColor(STYLE_COLORS[i][1], STYLE_COLORS[i][2])
-    end
-    for i = 1, #STYLE_VARS_F do
-        imgui.PushStyleVarFloat(STYLE_VARS_F[i][1], STYLE_VARS_F[i][2])
-    end
-    for i = 1, #STYLE_VARS_V do
-        imgui.PushStyleVarVec2(STYLE_VARS_V[i][1], STYLE_VARS_V[i][2])
-    end
-end
-
-local function popStyle()
-    imgui.PopStyleVar(STYLE_VAR_COUNT)
-    imgui.PopStyleColor(#STYLE_COLORS)
-end
+    Draw-list colours are packed 0xAABBGGRR, not the 0xAARRGGBB used elsewhere.
+]]
+local COL_ROW = bit.bor(
+    bit.lshift(math.floor(0.10 * 255 + 0.5), 24),
+    bit.lshift(0xDE, 16), bit.lshift(0xCF, 8), 0x3A)
 
 -- ---------------------------------------------------------------------------
 -- Icons and labels
@@ -1387,6 +1338,7 @@ local function icon(name)
 end
 
 local MODE_ICONS = {
+    entering = "SIGN_IN_ALT",
     ped = "WALKING",  pedint = "DOOR_OPEN",  snipergun = "CROSSHAIRS",
     spraygun = "SPRAY_CAN", veh = "CAR_SIDE", moto = "MOTORCYCLE",
     bike = "BICYCLE", heli = "HELICOPTER",   plane = "PLANE",
@@ -1396,14 +1348,19 @@ local MODE_ICONS = {
 -- Rows in display order. The long slider captions ("FPS in helicopters") are
 -- gone: the value now lives inside the slider and the row sits under a heading,
 -- so a short noun is all the label has to carry.
+-- Two groups, split on whether you are in something or not, rather than the
+-- land/air/water split that came before. "Getting in" is what forced it: it
+-- applies to every vehicle, so it belonged to all three of those groups or to
+-- none of them, and a section of its own for a single row read as noise.
+-- Swimming moves the other way for the same reason - it is a ped state like
+-- the rest of ON FOOT, not a vehicle.
 local SLIDER_GROUPS = {
-    {title = "ON FOOT", iconName = "WALKING",  keys = {"ped", "pedint", "snipergun", "spraygun"}},
-    {title = "LAND",    iconName = "CAR_SIDE", keys = {"veh", "moto", "bike"}},
-    {title = "AIR",     iconName = "PLANE",    keys = {"heli", "plane"}},
-    {title = "WATER",   iconName = "SHIP",     keys = {"boat", "swim"}},
+    {title = "ON FOOT",  iconName = "WALKING",  keys = {"ped", "pedint", "swim", "snipergun", "spraygun"}},
+    {title = "VEHICLES", iconName = "CAR_SIDE", keys = {"entering", "veh", "moto", "bike", "heli", "plane", "boat"}},
 }
 
 local ROW_LABELS = {
+    entering = "Getting in",
     ped  = "Exterior",   pedint = "Interior",   snipergun = "Sniper scope",
     spraygun = "Spray can", veh = "Car",        moto = "Motorcycle",
     bike = "Bicycle",    heli = "Helicopter",   plane = "Plane",
@@ -1444,40 +1401,15 @@ end
 -- ---------------------------------------------------------------------------
 -- Window dragging
 -- ---------------------------------------------------------------------------
--- A local helper now, rather than a new method grafted onto the shared imgui
--- table, and its drag state lives in upvalues instead of the two undeclared
--- globals (currentlyDragging / tempOffset) the old version leaked into _G.
-local dragOwner, dragOffsetX, dragOffsetY = nil, 0, 0
+--[[
+    GONE - akacross.window does this.
 
-local function handleWindowDragging(menuId, pos, size, pivot, dragging)
-    if not dragging then return pos.x, pos.y, false end
-
-    local mouse = imgui.GetMousePos()
-    local offsetX, offsetY = size.x * pivot.x, size.y * pivot.y
-    local boxX, boxY = pos.x - offsetX, pos.y - offsetY
-
-    local display = imgui.GetIO().DisplaySize
-    local screenW, screenH = display.x, display.y
-
-    if mouse.x >= boxX and mouse.x <= boxX + size.x
-       and mouse.y >= boxY and mouse.y <= boxY + size.y then
-        if imgui.IsMouseClicked(0) and not imgui.IsAnyItemHovered() then
-            dragOwner = menuId
-            dragOffsetX, dragOffsetY = mouse.x - boxX, mouse.y - boxY
-        end
-    end
-
-    if dragOwner ~= menuId then return pos.x, pos.y, false end
-
-    if imgui.IsMouseReleased(0) or imgui.IsAnyItemHovered() then
-        dragOwner = nil
-        return pos.x, pos.y, false
-    end
-
-    local newX = math.max(0, math.min(mouse.x - dragOffsetX, screenW - size.x))
-    local newY = math.max(0, math.min(mouse.y - dragOffsetY, screenH - size.y))
-    return newX + offsetX, newY + offsetY, true
-end
+    What was here: a 35-line handleWindowDragging plus three upvalues of drag
+    state, a hit test against the pivot-corrected box, a clamp to the display,
+    and the SetNextWindowPos(Always vs FirstUseEver) dance at the call site that
+    had to know which of those two the drag was in. The registry's _placeWindow
+    has done all of it since it landed, for every other window in this folder.
+]]
 
 -- ---------------------------------------------------------------------------
 -- Chat helper
@@ -1512,6 +1444,17 @@ local function loadFontIcons(fontSize, minRange, maxRange, path)
 end
 
 imgui.OnInitialize(function()
+    --[[
+        The theme, on the render thread because apply() writes the live ImGui
+        style. Every metric in it is in scaled pixels, and akacross.scale
+        computes its factor lazily off the display size, so there is nothing to
+        seed first - this mod has no UI-scale slider, only the automatic
+        resolution factor.
+    ]]
+    local okDpi, d = pcall(function() return imgui.GetDpiScale() end)
+    scaleM.setDpi(okDpi and d or 1.0)
+    styleM.apply(ACCENT, ACCENT_DIM)
+
     local ok, err = pcall(function() imgui.GetIO().IniFilename = nil end)
     if not ok then
         print(("[%s] could not disable imgui.ini: %s"):format(shortName:upper(), tostring(err)))
@@ -1546,6 +1489,17 @@ local WINDOW_FLAGS = imgui.WindowFlags.NoCollapse
 local WINDOW_TITLE = (scriptVersion and scriptVersion ~= "")
     and ("Auto FPS  v%s###AutoFPSSettings"):format(scriptVersion)
     or  "Auto FPS###AutoFPSSettings"
+
+--[[
+    The same title WITHOUT the ### id, for the drawn bar.
+
+    The id exists so ImGui does not treat "Auto FPS v0.4.0" and "Auto FPS
+    v0.4.1" as two different windows and forget where the user put this one.
+    ImGui's own title bar splits the string there; a bar we draw ourselves is
+    handed `e.title() or name` and prints it, so without this the strip would
+    read "Auto FPS  v0.4.0###AutoFPSSettings".
+]]
+local WINDOW_DISPLAY = WINDOW_TITLE:gsub('###.*$', '')
 
 local LABEL_COL_W = 142   -- left column of a slider row
 local CARD_H      = 56
@@ -1592,45 +1546,20 @@ local function statusLine()
     return autofps.settings.lowCpu and "Sleeping between frames" or "Spinning between frames"
 end
 
-local function drawHeaderCard(x0, avail)
-    local dl  = imgui.GetWindowDrawList()
-    local org = imgui.GetCursorScreenPos()
-    local x, y = org.x, org.y
+--[[
+    The header card is akacross.style's, and the three strings are FUNCTIONS
+    because that is what it takes - it calls them once per frame and the
+    caching above means they cost a table lookup unless the mode or cap moved.
 
-    rect(dl, x, y, x + avail, y + CARD_H, COL_CARD, 6)
-    rect(dl, x, y + 7, x + 3, y + CARD_H - 7, COL_EDGE, 1.5)
-
-    local mode, cap = headerStrings()
-    local capSize = imgui.CalcTextSize(cap)
-
-    imgui.SetCursorPosY(imgui.GetCursorPosY() + 9)
-
-    imgui.SetCursorPosX(x0 + CARD_PAD)
-    imgui.TextColored(COL_ACCENT_TEXT, mode)
-
-    imgui.SameLine()
-    imgui.SetCursorPosX(x0 + avail - capSize.x - CARD_PAD)
-    if currentLimit then imgui.Text(cap) else imgui.TextDisabled(cap) end
-
-    imgui.SetCursorPosX(x0 + CARD_PAD)
-    imgui.TextDisabled(statusLine())
-
-    imgui.SetCursorPosY(imgui.GetCursorPosY() + 12)
-end
-
--- Heading text on the left, a hairline rule filling the rest of the row.
-local function drawSectionHeading(text)
-    imgui.Dummy(SPACER_XS)
-    imgui.TextDisabled(text)
-    imgui.SameLine()
-
-    local org = imgui.GetCursorScreenPos()
-    local rem = imgui.GetContentRegionAvail().x
-    rect(imgui.GetWindowDrawList(), org.x + 2, org.y + 8, org.x + rem, org.y + 9, COL_RULE)
-
-    ruleSpan.x = rem
-    imgui.Dummy(ruleSpan)
-end
+    `status` in particular must return exactly ONE string with no format
+    specifiers in it: style.card feeds the result straight to imgui.TextDisabled,
+    which is printf.
+]]
+local CARD = {
+    title  = function() return (headerStrings()) end,
+    right  = function() local _, cap = headerStrings() return cap end,
+    status = statusLine,
+}
 
 local ROW_FMT_VALUE = "%d FPS"
 local ROW_FMT_NONE  = "No limit"
@@ -1649,7 +1578,9 @@ local function drawSliderRow(key, maxFPS, avail, sliderW)
 
     imgui.AlignTextToFramePadding()
     if live then
-        imgui.TextColored(COL_ACCENT_TEXT, def.rowLabel)
+        -- the live row's label in the accent, read off the live style so it
+        -- follows apply() instead of a second copy of the colour
+        imgui.TextColored(imgui.GetStyle().Colors[imgui.Col.CheckMark], def.rowLabel)
     else
         imgui.Text(def.rowLabel)
     end
@@ -1671,7 +1602,7 @@ local function drawSettings()
     local avail   = imgui.GetContentRegionAvail().x
     local sliderW = avail - LABEL_COL_W
 
-    drawHeaderCard(x0, avail)
+    styleM.card(CARD)
 
     if imgui.Checkbox(ENABLE_LABEL, ui.enable) then
         autofps.settings.enable = ui.enable[0]
@@ -1691,7 +1622,9 @@ local function drawSettings()
 
     local resetSize = imgui.CalcTextSize(RESET_LABEL)
     imgui.SameLine()
-    imgui.SetCursorPosX(x0 + avail - resetSize.x - 18)
+    -- scaled like every other metric in this panel: a raw 18 would stay 18
+    -- physical pixels while the button beside it grew with the UI factor
+    imgui.SetCursorPosX(x0 + avail - resetSize.x - scaleM.f(18))
     if imgui.Button(RESET_LABEL) then
         -- Window placement is deliberately preserved: SetNextWindowPos only
         -- re-asserts while dragging, so resetting the stored position here would
@@ -1723,7 +1656,7 @@ local function drawSettings()
 
     local maxFPS = autofps.settings.maxFPS
     for _, group in ipairs(SLIDER_GROUPS) do
-        drawSectionHeading(group.heading)
+        styleM.section(group.heading)
         for _, key in ipairs(group.keys) do
             drawSliderRow(key, maxFPS, avail, sliderW)
         end
@@ -1738,7 +1671,7 @@ end
 -- subscription and by the cursor consumer below, so the two can never disagree
 -- about whether a window is on screen.
 local function frameActive()
-    return menu.initialized[0] and isSampLoaded() and isSampAvailable()
+    return not terminating and menu.initialized[0] and isSampLoaded() and isSampAvailable()
 end
 
 local function settingsVisible()
@@ -1749,67 +1682,107 @@ end
 -- than at each of the three sites that can flip it. The chat command, Escape
 -- and ImGui's own titlebar X all just move the bool; this is what notices. The
 -- X button in particular used to slip past both save paths entirely.
-local windowWasOpen = false
+--[[
+    THE WINDOW IS ON akacross.window NOW.
 
-local settingsFrame = imgui.OnFrame(
-    frameActive,
-    function()
-        -- Cursor, ImGui input capture and the player lock belong entirely to
-        -- akacross.cursor now (see the registration block below). Nothing here
-        -- touches HideCursor, showCursor or lockPlayerControl.
-        if escapePressed then
-            escapePressed = false
-            menu.settings.window[0] = false
-        end
+    The subscription below used to carry, inline: an Escape flag drained at the
+    top of the frame, an open/close edge detector, the drag call, both
+    SetNextWindowPos branches, SetNextWindowSize, and a Begin/End pair with the
+    body pcall'd between a style push and pop. The registry owns every one of
+    those, and owns them the same way for all nine windows in this folder.
 
-        local windowOpen = menu.settings.window[0]
-        if windowOpen ~= windowWasOpen then
-            windowWasOpen = windowOpen
-            if windowOpen then
-                syncUiFromConfig()
-            else
-                saveSettings()
+    The two things that are genuinely this mod's - "re-read the config when the
+    window opens" and "write it back when it closes" - are the onOpen/onClose
+    hooks, which the registry fires on the visibility EDGE. That is exactly what
+    the hand-rolled `windowWasOpen` comparison was doing, including for the
+    titlebar X that used to slip past both save paths.
+]]
+local screenRes = imgui.ImVec2(0, 0)
+local mousePos  = imgui.ImVec2(0, 0)
+
+-- The config stores the position as a plain {x, y} table (it is JSON), and the
+-- registry wants an ImVec2 it can move. This is the bridge: the registry drags
+-- the vector, and onClose copies it back out to the config that gets saved.
+local settingsPos = imgui.ImVec2(defaults.window.pos.x, defaults.window.pos.y)
+
+-- Forward-declared: onTitleBar below closes over this name, and inside the
+-- constructor call it is not yet assigned.
+local windows
+windows = windowM.new{
+    screenRes = screenRes,
+    mousePos = mousePos,
+    -- The registry's own bar, with the fill passed in: window 0.3.0 defaults it
+    -- to the ACTIVE ACCENT, which would be a solid cyan strip. This mod is
+    -- where the dark-panel-bar-plus-live-accent split came from, so it is the
+    -- last one that should get that wrong.
+    onTitleBar = function(name, title)
+        local e = windows and windows:get(name)
+        if not e then return end
+        local h = e.titlebarHeight and e.titlebarHeight[0]
+        styleM.titleBar{
+            title = title,
+            color = TITLEBAR_FILL,
+            scaledHeight = (h and h > 0) and h or nil,
+            onClose = function() e.open[0] = false end,
+        }
+    end,
+}
+
+windows:add(WINDOW_TITLE, {
+    open = menu.settings.window,
+    title = function() return WINDOW_DISPLAY end,
+    pos = settingsPos,
+    pivot = menu.settings.pivot,
+    size = menu.settings.size,
+    -- NoTitleBar is how a window adopts the registry's bar; without it ImGui's
+    -- own strip is still underneath.
+    flags = WINDOW_FLAGS + imgui.WindowFlags.NoTitleBar,
+    borderSize = new.float(1),
+    dragging = new.bool(true),
+    titlebarHeight = new.int(30),
+    overlay = new.bool(false),
+    allowCursor = new.bool(true),
+    sizer = function(size)
+        size.x = scaleM.i(WINDOW_W)
+        size.y = scaleM.i(WINDOW_H)
+        scaleM.clampToScreen(size, 0.92)
+    end,
+    -- Re-read the config into the widget buffers on the way in...
+    onOpen = function()
+        settingsPos.x, settingsPos.y = autofps.window.pos.x, autofps.window.pos.y
+        syncUiFromConfig()
+        -- akacross.cursor's own thread would pick this up on its next tick;
+        -- recomputing here means the pointer appears on THIS frame instead.
+        cursorM.update()
+    end,
+    -- ...and write the (possibly dragged) position plus the caps back on the
+    -- way out. This is the ONE save path now, so the titlebar X, the chat
+    -- command and Escape all persist identically.
+    onClose = function()
+        autofps.window.pos.x, autofps.window.pos.y = settingsPos.x, settingsPos.y
+        saveSettings()
+        cursorM.update()
+    end,
+    draw = function()
+        local ok, err = pcall(drawSettings)
+        if not ok then
+            drawFails = drawFails + 1
+            if drawFails <= 3 then
+                print(("[%s] settings window error: %s"):format(shortName:upper(), tostring(err)))
             end
-            -- recompute now so the cursor appears/drops on this frame rather
-            -- than on the manager's next tick
-            cursorM.update()
         end
+    end,
+})
 
-        if not windowOpen then return end
+windows:buildSizes()
+scaleM.onRebuild(function() windows:buildSizes() end)
 
-        local newX, newY, dragged = handleWindowDragging(
-            "AutoFPSSettings", autofps.window.pos, menu.settings.size, menu.settings.pivot, menu.settings.dragging)
-
-        if dragged then
-            autofps.window.pos.x, autofps.window.pos.y = newX, newY
-            windowPos.x, windowPos.y = newX, newY
-            imgui.SetNextWindowPos(windowPos, imgui.Cond.Always, menu.settings.pivot)
-        else
-            windowPos.x, windowPos.y = autofps.window.pos.x, autofps.window.pos.y
-            imgui.SetNextWindowPos(windowPos, imgui.Cond.FirstUseEver, menu.settings.pivot)
-        end
-
-        imgui.SetNextWindowSize(menu.settings.size, imgui.Cond.FirstUseEver)
-
-        -- Begin/End are paired unconditionally, and the body is guarded so an
-        -- error inside it can never skip End() and unbalance ImGui's stack. The
-        -- style push/pop wraps that whole structure for the same reason: both
-        -- stacks are global to the process, so an unbalanced one is every other
-        -- script's problem too, and the pcall only protects what it encloses.
-        pushStyle()
-        if imgui.Begin(WINDOW_TITLE, menu.settings.window, WINDOW_FLAGS) then
-            local ok, err = pcall(drawSettings)
-            if not ok then
-                drawFails = drawFails + 1
-                if drawFails <= 3 then
-                    print(("[%s] settings window error: %s"):format(shortName:upper(), tostring(err)))
-                end
-            end
-        end
-        imgui.End()
-        popStyle()
-    end
-)
+local settingsFrame = imgui.OnFrame(frameActive, function()
+    local res = imgui.GetIO().DisplaySize
+    screenRes.x, screenRes.y = res.x, res.y
+    mousePos.x, mousePos.y = getCursorPos()
+    windows:render()
+end)
 
 -- ---------------------------------------------------------------------------
 -- Cursor / input / player-lock ownership (akacross.cursor)
@@ -1845,17 +1818,14 @@ cursorM.register("autofps:settings", {
 -- ---------------------------------------------------------------------------
 -- Window messages
 -- ---------------------------------------------------------------------------
-local VK_ESC = VK_ESCAPE or 0x1B
-
-function onWindowMessage(msg, wparam)
-    if wparam ~= VK_ESC or msg == wm.WM_CHAR then return end
-    if not menu.settings.window[0] then return end
-
-    if msg == wm.WM_KEYDOWN then
-        consumeWindowMessage(true, false)
-    elseif msg == wm.WM_KEYUP then
-        escapePressed = true
-    end
+--[[
+    Escape closes the top open window, and akacross.window arbitrates that
+    across every script using it - which is why this is one delegating call
+    rather than the flag-and-drain pair it replaces. The registry consumes the
+    message itself and closes on the KEYUP edge; reg:render() runs escapeTick.
+]]
+function onWindowMessage(msg, wparam, lparam)
+    windowM.escapeKey(msg, wparam, lparam)
 end
 
 -- ---------------------------------------------------------------------------
@@ -1867,6 +1837,9 @@ end
 function onScriptTerminate(terminated, quitGame)
     local me = (type(script) == "table" and script.this) or thisScriptRef
     if terminated ~= me then return end
+    -- Close the exit gate first: everything below can yield or fault, and
+    -- the renderer must not still be drawing while it does.
+    terminating = true
 
     targetFrameMs = nil
     endHighResTimers()

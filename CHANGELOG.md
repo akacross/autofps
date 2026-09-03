@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.5.0
+
+**Shared runtime**
+
+- The menu now draws through the shared `akacross` runtime instead of this
+  script's private copies. `handleWindowDragging`, `pushStyle`/`popStyle`,
+  `drawHeaderCard`, `drawSectionHeading`, `vec4` and `abgr` are gone; the
+  window registry (`akacross.window`), theme (`akacross.style`) and UI scale
+  (`akacross.scale`) own them now, alongside the `akacross.cursor` this script
+  already used.
+- Net effect is 279 lines removed against 226 added: the same menu, drawn by
+  code that is fixed once for every mod rather than once per mod. Escape
+  closing the menu rather than opening GTA's pause screen is one of the
+  behaviours that came with the registry.
+- The archive now carries `lib/akacross/{deps,imgui_funcs,scale,style,window}.lua`.
+  They are hard requirements of 0.5.0 - without them the script refuses to
+  start rather than coming up without a menu.
+
+## 0.4.0
+
+- **Entry boost**: the frame cap is lifted while entering a vehicle, so the
+  get-in animation does not run at the on-foot cap. It triggers on animation
+  `09DE` rather than on the mode flip, which is what makes it fire at the
+  start of the animation instead of after it.
+- The vehicle get-in animation is capped as its own mode, separate from ON
+  FOOT and from VEHICLES.
+- The mode list is folded into two groups, **ON FOOT** and **VEHICLES**,
+  rather than one flat list of six.
+- The settings window sizes itself to its content instead of carrying a fixed
+  height.
+
 ## 0.3.0
 
 **Frame pacing**

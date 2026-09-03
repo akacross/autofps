@@ -1,3 +1,6 @@
+# Screenshots are for the README only, not for the drop-in install zip.
+media/ export-ignore
+
 # Vendored third-party files are stored exactly as upstream ships them.
 # Do not let core.autocrlf or eol normalisation rewrite them.
 lib/mimgui/**   -text

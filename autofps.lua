@@ -1,6 +1,6 @@
 script_name("autofps")
 script_description("Per-activity FPS limiter: separate caps for on foot, driving, flying, boating, swimming and aiming.")
-script_version("0.5.0")
+script_version("0.5.1")
 script_authors("akacross")
 script_url("https://akacross.net/")
 
@@ -38,8 +38,9 @@ local DEPENDENCIES = {
     {name = 'ffi',               var = 'ffi'},
     {name = 'memory',            var = 'memory'},
     {name = 'bit',               var = 'bit'},
-    {name = 'mimgui',            var = 'imgui'},
+    {name = 'akacross.mimgui',            var = 'imgui'},
     {name = 'akacross.cursor',   var = 'cursorM'},
+    {name = 'akacross.notifications', var = 'notification'},
     {name = 'akacross.style',    var = 'styleM'},
     {name = 'akacross.window',   var = 'windowM'},
     {name = 'akacross.scale',    var = 'scaleM'},
@@ -81,6 +82,7 @@ local memory   = modules.memory
 local bit      = modules.bit
 local imgui    = modules.imgui
 local cursorM  = modules.cursorM
+local notification = modules.notification
 local styleM   = modules.styleM
 local windowM  = modules.windowM
 local scaleM   = modules.scaleM
@@ -1741,6 +1743,7 @@ windows:add(WINDOW_TITLE, {
     dragging = new.bool(true),
     titlebarHeight = new.int(30),
     overlay = new.bool(false),
+    role = windowM.ROLE_WINDOW,
     allowCursor = new.bool(true),
     sizer = function(size)
         size.x = scaleM.i(WINDOW_W)
@@ -1760,7 +1763,11 @@ windows:add(WINDOW_TITLE, {
     -- command and Escape all persist identically.
     onClose = function()
         autofps.window.pos.x, autofps.window.pos.y = settingsPos.x, settingsPos.y
-        saveSettings()
+        if saveSettings() then
+            notification.Notification(scriptName, "Settings saved.", "success", 5.0)
+        else
+            notification.Notification(scriptName, "Settings could not be saved; see moonloader.log.", "error", 7.0)
+        end
         cursorM.update()
     end,
     draw = function()
@@ -1781,7 +1788,9 @@ local settingsFrame = imgui.OnFrame(frameActive, function()
     local res = imgui.GetIO().DisplaySize
     screenRes.x, screenRes.y = res.x, res.y
     mousePos.x, mousePos.y = getCursorPos()
+    notification.RenderNotifications()
     windows:render()
+    notification.RenderModalNotifications()
 end)
 
 -- ---------------------------------------------------------------------------
@@ -1805,6 +1814,7 @@ cursorM.setup({
     log    = print,
 })
 cursorM.attach(settingsFrame)
+notification.AttachCursor(cursorM, scriptName, frameActive)
 
 cursorM.register("autofps:settings", {
     -- exactly the predicate that decides whether the window renders, so it can
@@ -1819,7 +1829,7 @@ cursorM.register("autofps:settings", {
 -- Window messages
 -- ---------------------------------------------------------------------------
 --[[
-    Escape closes the top open window, and akacross.window arbitrates that
+    Escape closes the focused window, and akacross.window arbitrates that
     across every script using it - which is why this is one delegating call
     rather than the flag-and-drain pair it replaces. The registry consumes the
     message itself and closes on the KEYUP edge; reg:render() runs escapeTick.

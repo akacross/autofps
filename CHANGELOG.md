@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.1
+
+**Shared runtime**
+
+- Catches up with the current `akacross` runtime. This mod's own behaviour is
+  unchanged.
+- When a mod that ships the shared overlay host is installed (autobind, hud,
+  fastmap, driving, vstorage or wanted), this menu and other mods' menus
+  stack in a consistent order, and clicking either one brings it to the
+  front. Without one, the menu draws exactly as before.
+- Ships the versioned mimgui bundle (`lib/akacross/mimgui/`), with 1.72 as
+  the default binding.
+
 ## 0.5.0
 
 **Shared runtime**

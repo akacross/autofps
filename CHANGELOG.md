@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.2
+
+Shared-runtime catch-up. autofps behaves as before; the changes are in the akacross libraries it ships.
+
+- **A log file and a `/afps log` command.** Everything the mod reports now also goes to `moonloader/logs/akacross.log` (one file shared by every akacross mod, rotated at 1 MB). `/afps log` shows what reaches chat and where the file is; `/afps log <off|error|warn|info|debug|trace>` changes it. moonloader.log keeps only warnings and errors.
+- **Toasts from different mods share one stack** instead of drawing over each other, with redesigned cards (a repeated message shows a count instead of stacking copies). Toasts no longer leak ImGui windows over a long session.
+
 ## 0.5.1
 
 **Shared runtime**

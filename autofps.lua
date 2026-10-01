@@ -1,6 +1,6 @@
 script_name("autofps")
 script_description("Per-activity FPS limiter: separate caps for on foot, driving, flying, boating, swimming and aiming.")
-script_version("0.5.1")
+script_version("0.5.2")
 script_authors("akacross")
 script_url("https://akacross.net/")
 
@@ -41,6 +41,7 @@ local DEPENDENCIES = {
     {name = 'akacross.mimgui',            var = 'imgui'},
     {name = 'akacross.cursor',   var = 'cursorM'},
     {name = 'akacross.notifications', var = 'notification'},
+    {name = 'akacross.log', var = 'logM'},
     {name = 'akacross.style',    var = 'styleM'},
     {name = 'akacross.window',   var = 'windowM'},
     {name = 'akacross.scale',    var = 'scaleM'},
@@ -87,6 +88,11 @@ local styleM   = modules.styleM
 local windowM  = modules.windowM
 local scaleM   = modules.scaleM
 local fa       = modules.fa
+
+-- The script's logger (akacross.log): errors and warnings to moonloader.log,
+-- info and above to logs\akacross.log as well, shared with the other mods.
+local logM = modules.logM
+local log = logM.setup{name = scriptName}
 
 -- ---------------------------------------------------------------------------
 -- Paths, colours, constants
@@ -171,7 +177,7 @@ do
     ]])
 
     if not cdefOk then
-        print(("[%s] ffi.cdef failed: %s"):format(shortName:upper(), tostring(cdefErr)))
+        log.error("ffi.cdef failed: %s", tostring(cdefErr))
     else
         local ok
         ok, kernel32 = pcall(ffi.load, "kernel32.dll")
@@ -618,8 +624,7 @@ local function resolveSamp(name)
             -- line in the log either way: one of the two is wrong, and knowing
             -- which build it happened on is the whole diagnostic.
             if rva and (at - base) ~= rva then
-                print(("[%s] note: %s scanned to rva 0x%X but the table says 0x%X on SAMP %s -- using the scan")
-                    :format(shortName:upper(), name, at - base, rva, tag))
+                log.warn("note: %s scanned to rva 0x%X but the table says 0x%X on SAMP %s -- using the scan", name, at - base, rva, tag)
             end
             return at, 'signature'
         end
@@ -781,8 +786,11 @@ local function disableFrameSleepStub()
         :format(at, at - getModuleHandle("samp.dll"), how)
 end
 
+-- the patch reports: success, refusals and failures alike, so the level is
+-- read from the words (akacross.log guess)
+local logPatches = log.scope('patches')
 local function afpsPrint(fmt, ...)
-    print(("[%s] %s"):format(shortName:upper(), fmt:format(...)))
+    logPatches.line(fmt:format(...))
 end
 
 local function removeSampFpsLimit()
@@ -1063,7 +1071,7 @@ end
 local function saveSettings()
     local ok, err = writeConfigFile(Files.settings, autofps)
     if not ok then
-        print(("[%s] error saving config to %s: %s"):format(shortName:upper(), Files.settings, tostring(err)))
+        log.error("error saving config to %s: %s", Files.settings, tostring(err))
     end
     return ok
 end
@@ -1080,7 +1088,7 @@ local function loadSettings()
             return
         end
 
-        print(("[%s] config unreadable (%s), starting from defaults"):format(shortName:upper(), tostring(err)))
+        log.error("config unreadable (%s), starting from defaults", tostring(err))
         -- Keep the broken file around instead of silently discarding it.
         -- os.rename signals failure by *returning* nil, it does not raise, so
         -- the pcall status alone says nothing - the second value is the answer.
@@ -1418,7 +1426,7 @@ end
 -- ---------------------------------------------------------------------------
 local function formattedAddChatMessage(message, color)
     if not isSampAvailable() then
-        print(("[%s] %s"):format(shortName:upper(), message))
+        log.line(message)   -- no chat yet: keep it on record instead
         return
     end
     sampAddChatMessage(("[%s] {%06x}%s"):format(shortName:upper(), color or clr.WHITE, message), clr.LIGHTBLUE)
@@ -1459,7 +1467,7 @@ imgui.OnInitialize(function()
 
     local ok, err = pcall(function() imgui.GetIO().IniFilename = nil end)
     if not ok then
-        print(("[%s] could not disable imgui.ini: %s"):format(shortName:upper(), tostring(err)))
+        log.error("could not disable imgui.ini: %s", tostring(err))
     end
 
     -- AddFontFromFileTTF asserts inside ImGui when handed a path that does not
@@ -1469,7 +1477,7 @@ imgui.OnInitialize(function()
         if fontOk then
             iconsReady = true
         else
-            print(("[%s] icon font failed to load: %s"):format(shortName:upper(), tostring(fontErr)))
+            log.error("icon font failed to load: %s", tostring(fontErr))
         end
     end
 end)
@@ -1775,7 +1783,7 @@ windows:add(WINDOW_TITLE, {
         if not ok then
             drawFails = drawFails + 1
             if drawFails <= 3 then
-                print(("[%s] settings window error: %s"):format(shortName:upper(), tostring(err)))
+                log.error("settings window error: %s", tostring(err))
             end
         end
     end,
@@ -1811,7 +1819,7 @@ end)
 cursorM.setup({
     guards = { spawned = false },
     debug  = false,
-    log    = print,
+    log    = log.scope('cursor').line,
 })
 cursorM.attach(settingsFrame)
 notification.AttachCursor(cursorM, scriptName, frameActive)
@@ -1895,7 +1903,7 @@ function main()
     syncUiFromConfig()
 
     if not timerUsable then
-        print(("[%s] no high-resolution timer available - the FPS limiter is disabled"):format(shortName:upper()))
+        log.warn("no high-resolution timer available - the FPS limiter is disabled")
     end
 
     while not isSampAvailable() do wait(100) end
@@ -1906,11 +1914,14 @@ function main()
     -- engages once tick() has run.
     local cleared, clearErr = pcall(clearFramePacing)
     if not cleared then
-        print(("[%s] frame pacing patches failed: %s"):format(shortName:upper(), tostring(clearErr)))
+        log.error("frame pacing patches failed: %s", tostring(clearErr))
     end
 
     -- Just move the bool; the OnFrame edge detector does the sync/save.
-    sampRegisterChatCommand(shortName, function()
+    sampRegisterChatCommand(shortName, function(params)
+        -- `/afps log [level|area]`: what autofps shows in chat (akacross.log)
+        local logArgs = params and params:match("^%s*[Ll][Oo][Gg]%f[%A]%s*(.-)%s*$")
+        if logArgs then log.reply(logArgs, "/" .. shortName .. " log") return end
         menu.settings.window[0] = not menu.settings.window[0]
     end)
 
@@ -1933,7 +1944,7 @@ function main()
             if not ok then
                 tickFails = tickFails + 1
                 if tickFails <= 3 then
-                    print(("[%s] mode update failed: %s"):format(shortName:upper(), tostring(err)))
+                    log.error("mode update failed: %s", tostring(err))
                 end
             end
         end

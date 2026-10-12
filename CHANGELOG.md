@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.3
+
+Settings move to `config/autofps/`, an Interface tab, and labels that fit at any UI scale.
+
+- A missing or damaged file is repaired from this version's own copy, never a newer one.
+- Settings moved to `config/autofps/` (your old autofps.json is imported once).
+- Settings save themselves two seconds after you stop changing them, and when the game closes.
+- An Interface tab with the UI scale every akacross mod shares.
+- A Menu key you can bind to open this window (unbound by default).
+- **Updates are offered, never installed on their own**: Interface tab > Updates shows what an update would download, and `/afps update` installs it. Checking at startup is off by default.
+- Menus and on-screen panels redraw only when something changes or you use them, which leaves more frames for the game; `/perf` shows what every akacross mod costs per frame.
+- A key you have just bound no longer fires on the same press that bound it.
+- Closing the game no longer releases graphics objects into a device that is shutting down (a crash on exit).
+- At a large UI scale the labels are no longer cut off ("Swimmin", "Sniper sc"), and the window opens fully on screen instead of past its edge.
+
 ## 0.5.2
 
 Shared-runtime catch-up. autofps behaves as before; the changes are in the akacross libraries it ships.

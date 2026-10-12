@@ -1,8 +1,13 @@
+-- SPDX-License-Identifier: GPL-3.0-or-later
 script_name("autofps")
 script_description("Per-activity FPS limiter: separate caps for on foot, driving, flying, boating, swimming and aiming.")
-script_version("0.5.2")
+script_version("0.5.3")
 script_authors("akacross")
-script_url("https://akacross.net/")
+script_url("https://gitlab.com/akacross/autofps")
+
+-- Profiler first (akacross.perf): it has to see every wait() and event handler
+-- this script registers. Inert until /perf turns it on for every mod at once.
+do local ok, perf = pcall(require, 'akacross.perf'); if ok then perf.setup{env = getfenv(1)} end end
 
 -- ---------------------------------------------------------------------------
 -- Script information
@@ -11,6 +16,9 @@ local thisScriptRef = thisScript()
 local scriptName    = thisScriptRef.name
 local scriptVersion = thisScriptRef.version
 local shortName     = "afps"
+local MOD_ID        = 'autofps'
+local REPO_URL      = 'https://gitlab.com/akacross/autofps'
+local RELEASE_REF   = 'v' .. scriptVersion
 
 -- Exit gate. Set true in onScriptTerminate so the OnFrame draw callback stops
 -- before the D3D teardown. docs/CRASH_ANALYSIS.md step 0 (the #7/#8/#9 family):
@@ -42,40 +50,136 @@ local DEPENDENCIES = {
     {name = 'akacross.cursor',   var = 'cursorM'},
     {name = 'akacross.notifications', var = 'notification'},
     {name = 'akacross.log', var = 'logM'},
+    {name = 'akacross.commands', var = 'cmdM'},   -- chat commands, handed back on terminate
+    {name = 'autofps.pacing',       var = 'pacingM'},   -- signatures, modes and caps (host-tested)
+    {name = 'akacross.config', var = 'configM'},
     {name = 'akacross.style',    var = 'styleM'},
     {name = 'akacross.window',   var = 'windowM'},
     {name = 'akacross.scale',    var = 'scaleM'},
-    {name = 'fAwesome5',         var = 'fa', required = false},
+    {name = 'akacross.imgui_funcs', var = 'imguiF'},
+    {name = 'akacross.ui',       var = 'uiM'},
+    {name = 'akacross.font_atlas', var = 'fontAtlasM'},
+    {name = 'akacross.interface', var = 'interfaceM'},
+    {name = 'akacross.app',      var = 'appM'},
+    {name = 'akacross.updater',       var = 'updaterM'},   -- the release flow (UI-free)
+    {name = 'akacross.update_ui',     var = 'updateUiM'},   -- its banner, section and window
+    {name = 'akacross.hotkeys',  var = 'hotkeysM'},   -- the bind set (editor: akacross.keybinds)
 }
 
--- akacross.deps (docs/SHARED_RUNTIME.md) is the loader shared by the akacross
--- scripts, and it is strictly OPTIONAL: deleting lib/akacross/deps.lua must
--- never stop a script from loading. When it is absent the manifest above is
--- resolved by the plain loop below, which is what this script did before deps
--- existed - same required/optional split, same abort, just no shared reporting.
-local modules, depReport
-local okDeps, deps = pcall(require, 'akacross.deps')
-if okDeps and type(deps) == 'table' and deps.load then
-    modules, depReport = deps.load(DEPENDENCIES, {label = shortName:upper()})
-else
-    modules, depReport = {}, {ok = true, missing = {}}
-    for _, dep in ipairs(DEPENDENCIES) do
-        local ok, result = pcall(require, dep.name)
-        if ok and result then
-            modules[dep.var] = result
-        elseif dep.required ~= false then
-            depReport.ok = false
-            depReport.missing[#depReport.missing + 1] = dep.name
+-- Self-heal list: every file of the release closure that is ours to serve,
+-- fetched by deps when absent (lib/akacross/test/entry_check.lua checks it is
+-- complete). Third-party libraries are not ours to redistribute and stay out.
+-- Not DEPENDENCIES, whose order is the require sequence.
+local OWN_FILES = {
+    'akacross/cursor.lua', 'akacross/deps.lua', 'akacross/hash.lua', 'akacross/imgui_funcs.lua',
+    'akacross/log.lua', 'akacross/notifications.lua', 'akacross/overlay_client.lua',
+    'akacross/scale.lua', 'akacross/style.lua', 'akacross/window.lua',
+    'akacross/carbJsonConfig.lua', 'akacross/config.lua',
+    'akacross/app.lua', 'akacross/font_atlas.lua', 'akacross/fonts.lua', 'akacross/interface.lua',
+    'akacross/ui.lua',
+    'akacross/hotkeys.lua', 'akacross/keybinds.lua',
+    'akacross/update_ui.lua', 'akacross/updater.lua',
+    'akacross/commands.lua',
+    'akacross/perf.lua', 'akacross/perf_host.lua',   -- /perf, every mod at once
+    'autofps/pacing.lua',
+}
+
+-- ---------------------------------------------------------------------------
+-- Bootstrap (BOOT-2/3): the same bytes in every mod - only the identity locals
+-- (MOD_ID, REPO_URL, RELEASE_REF), DEPENDENCIES and OWN_FILES above it differ.
+-- lib/akacross/test/entry_check.lua fails any entry whose copy has drifted.
+-- ---------------------------------------------------------------------------
+
+-- Pinned to THIS release's tag, never a branch. A repair restores the bytes the
+-- installed version shipped; fetching a missing file from main would install
+-- newer code nobody asked for, which is an update - and updates are offered,
+-- never pushed.
+local LIB_URL = REPO_URL .. '/-/raw/' .. RELEASE_REF .. '/lib/'
+
+-- Stage zero: fetch deps.lua itself when it is the file that is missing or too
+-- old to run deps.prepare. Natives only - it repairs the thing it would import.
+local function bootstrapDeps()
+    if type(lua_thread) ~= 'table' or type(downloadUrlToFile) ~= 'function' then
+        return false
+    end
+    local path = getWorkingDirectory() .. '\\lib\\akacross\\deps.lua'
+    local probe = io.open(path, 'rb')
+    local text = probe and probe:read('*a') or ''
+    if probe then probe:close() end
+    if text:find('function deps.prepare', 1, true) then return false end
+    if #text > 0 then
+        -- an old copy is replaced at most once per version: a tag still
+        -- serving it must not be refetched every launch
+        local markerDir = getWorkingDirectory() .. '\\config\\' .. MOD_ID
+        local mf = io.open(markerDir .. '\\.depsboot', 'rb')
+        local seen = mf and mf:read('*a')
+        if mf then mf:close() end
+        if seen == scriptVersion then return false end
+        createDirectory(markerDir)
+        mf = io.open(markerDir .. '\\.depsboot', 'wb')
+        if mf then mf:write(scriptVersion); mf:close() end
+    end
+
+    print('[' .. shortName:upper() .. '] lib/akacross/deps.lua is ' .. (#text > 0 and 'too old' or 'missing') .. ' - fetching it, then repairing the rest')
+    createDirectory(getWorkingDirectory() .. '\\lib')
+    createDirectory(getWorkingDirectory() .. '\\lib\\akacross')
+    local staging = path .. '.new'
+    os.remove(staging)
+    downloadUrlToFile(LIB_URL .. 'akacross/deps.lua', staging, function(_, status)
+        if status == 6 then
+            lua_thread.create(function()
+                wait(750)   -- status 6 fires before the handle closes
+                if not loadfile(staging) then os.remove(staging) return end
+                os.remove(path)
+                if not os.rename(staging, path) then
+                    -- Wine/Windows: rename fails while any handle is open
+                    local src = io.open(staging, 'rb')
+                    local dst = src and io.open(path, 'wb')
+                    if dst then dst:write(src:read('*a')); dst:close() end
+                    if src then src:close() end
+                    os.remove(staging)
+                end
+                thisScriptRef:reload()
+            end)
         end
-    end
-    if not depReport.ok then
-        print(("[%s] cannot start - missing required module(s): %s")
-            :format(shortName:upper(), table.concat(depReport.missing, ", ")))
-    end
+    end)
+    return true
 end
 
--- Abort cleanly: nothing below this point runs, so no hook, no OnFrame and no
--- chat command is ever registered from a half-initialised script.
+if bootstrapDeps() then
+    function main() wait(-1) end
+    return
+end
+
+-- Everything after stage zero is deps.prepare: sync against this release's
+-- manifest (fetched once when absent), self-heal missing files, then load
+-- DEPENDENCIES in order. `repairing` means a download is under way and the
+-- script reloads when it lands, so this instance parks.
+local okDeps, deps = pcall(require, 'akacross.deps')
+if not (okDeps and type(deps) == 'table' and deps.prepare) then
+    print('[' .. shortName:upper() .. '] cannot start - lib/akacross/deps.lua is unavailable')
+    return
+end
+local modules, depReport, repairing = deps.prepare{
+    label        = shortName:upper(),
+    mod          = MOD_ID,
+    version      = scriptVersion,
+    manifestUrls = {   -- this version's manifest only; deps rejects any other version
+        LIB_URL .. MOD_ID .. '/manifest.lua',
+    },
+    files        = OWN_FILES,
+    baseUrl      = LIB_URL,
+    markerDir    = getWorkingDirectory() .. '\\config\\' .. MOD_ID,
+    reinstallUrl = REPO_URL .. '/-/releases',
+    reload       = function() thisScriptRef:reload() end,
+    dependencies = DEPENDENCIES,
+}
+if repairing then
+    function main() wait(-1) end
+    return
+end
+-- deps.load has already printed what is missing and installed a main() that
+-- repeats it in chat; a module cannot abort the chunk that required it.
 if not depReport.ok then return end
 
 local ffi      = modules.ffi
@@ -87,11 +191,21 @@ local notification = modules.notification
 local styleM   = modules.styleM
 local windowM  = modules.windowM
 local scaleM   = modules.scaleM
-local fa       = modules.fa
+local configM  = modules.configM
+local imguiF   = modules.imguiF
+local uiM      = modules.uiM
+local fontAtlasM = modules.fontAtlasM
+local interfaceM = modules.interfaceM
+local appM     = modules.appM
+local updaterM   = modules.updaterM
+local updateUiM  = modules.updateUiM
+local hotkeysM = modules.hotkeysM
 
 -- The script's logger (akacross.log): errors and warnings to moonloader.log,
 -- info and above to logs\akacross.log as well, shared with the other mods.
 local logM = modules.logM
+local cmdM = modules.cmdM
+local pacingM = modules.pacingM
 local log = logM.setup{name = scriptName}
 
 -- ---------------------------------------------------------------------------
@@ -105,8 +219,8 @@ local Paths = {
 }
 
 local Files = {
-    settings  = ("%s%s.json"):format(Paths.config, scriptName),
-    fawesome5 = Paths.resource .. 'fonts\\fa-solid-900.ttf',
+    -- <= 0.5.2 wrote config/autofps.json by hand; read once to import it
+    legacy    = ("%s%s.json"):format(Paths.config, scriptName),
 }
 
 -- Only the colours this script actually prints with. The old 60-entry palette
@@ -118,6 +232,7 @@ local clr = {
     GREY      = 0xAFAFAF,
     LIGHTBLUE = 0x33CCFF,
     RED       = 0xAA3333,
+    YELLOW    = 0xE8E86B,
 }
 
 local MIN_FPS       = 5    -- lowest cap the UI will offer
@@ -495,42 +610,12 @@ local sampSignatures = {
     },
 }
 
-local function parsePattern(text)
-    local bytes, fixed = {}, {}
-    for token in text:gmatch('%S+') do
-        if token:find('?', 1, true) then
-            bytes[#bytes + 1] = 0
-            fixed[#fixed + 1] = false
-        else
-            local value = tonumber(token, 16)
-            if not value then return nil end
-            bytes[#bytes + 1] = value
-            fixed[#fixed + 1] = true
-        end
-    end
-    return bytes, fixed
-end
-
--- Where to scan, from the module's in-memory PE headers.
---
--- `.text` and nothing else, whenever there is a `.text` -- both symbols were
--- verified to live there on all four builds. That restriction is not tidiness,
--- it is what keeps R1 and R2 working: those ship packed and carry three extra
--- executable `.poopN` sections. Only `.poop2` is DISCARDABLE, so a
--- "scan every non-discardable code section" rule happily walks `.poop0` and
--- `.poop1` as well -- roughly a megabyte of packer data that is mutated code at
--- runtime and can produce a second, bogus match. A build with no `.text` at all
--- falls back to the executable sections, since some answer beats none and the
--- one-match rule below is what catches a bad one.
---
--- VirtualSize is the bound that matters in memory, not SizeOfRawData.
-local IMAGE_SCN_CNT_CODE    = 0x00000020
-local IMAGE_SCN_MEM_EXECUTE = 0x20000000
-local IMAGE_SCN_DISCARDABLE = 0x02000000
-
+-- Where to scan, from the module's in-memory PE headers: read here, chosen by
+-- autofps.pacing.ranges (`.text` only whenever there is one - the packed R1/R2
+-- builds carry executable packer sections that can give a bogus second match).
 local function scanRanges(base)
-    local ok, ranges = pcall(function()
-        local text, code = {}, {}
+    local ok, sections = pcall(function()
+        local list = {}
         local e_lfanew = tonumber(ffi.cast('uint32_t*', base + 0x3C)[0])
         local nt = base + e_lfanew
         if tonumber(ffi.cast('uint32_t*', nt)[0]) ~= 0x00004550 then   -- 'PE\0\0'
@@ -540,26 +625,18 @@ local function scanRanges(base)
         local optSize = tonumber(ffi.cast('uint16_t*', nt + 20)[0])
         local table_  = nt + 24 + optSize
         for i = 0, count - 1 do
-            local hdr   = table_ + i * 40
-            local name  = (ffi.string(ffi.cast('char*', hdr), 8):gsub('%z+$', ''))
-            local vsize = tonumber(ffi.cast('uint32_t*', hdr + 8)[0])
-            local rva   = tonumber(ffi.cast('uint32_t*', hdr + 12)[0])
-            local rsize = tonumber(ffi.cast('uint32_t*', hdr + 16)[0])
-            local chars = tonumber(ffi.cast('uint32_t*', hdr + 36)[0])
-            local size  = (vsize > 0) and vsize or rsize
-            local exec  = bit.band(chars, IMAGE_SCN_CNT_CODE) ~= 0
-                       or bit.band(chars, IMAGE_SCN_MEM_EXECUTE) ~= 0
-            if size > 0 and bit.band(chars, IMAGE_SCN_DISCARDABLE) == 0 then
-                if name == '.text' then
-                    text[#text + 1] = {va = base + rva, size = size}
-                elseif exec then
-                    code[#code + 1] = {va = base + rva, size = size}
-                end
-            end
+            local hdr = table_ + i * 40
+            list[#list + 1] = {
+                name  = (ffi.string(ffi.cast('char*', hdr), 8):gsub('%z+$', '')),
+                vsize = tonumber(ffi.cast('uint32_t*', hdr + 8)[0]),
+                rva   = tonumber(ffi.cast('uint32_t*', hdr + 12)[0]),
+                rsize = tonumber(ffi.cast('uint32_t*', hdr + 16)[0]),
+                chars = tonumber(ffi.cast('uint32_t*', hdr + 36)[0]),
+            }
         end
-        return (#text > 0) and text or code
+        return list
     end)
-    return ok and ranges or {}
+    return ok and pacingM.ranges(base, sections) or {}
 end
 
 -- Returns the single match, or nil plus why. Two matches is treated as a failure
@@ -569,39 +646,19 @@ local function scanSamp(patternText)
     local base = getModuleHandle('samp.dll')
     if not base or base == 0 then return nil, 'samp.dll is not loaded' end
 
-    local bytes, fixed = parsePattern(patternText)
+    local bytes, fixed = pacingM.parsePattern(patternText)
     if not bytes or #bytes == 0 then return nil, 'malformed pattern' end
 
-    local n     = #bytes
-    local first = bytes[1]
-    local found = nil
-
-    for _, section in ipairs(scanRanges(base)) do
-        local ok, err = pcall(function()
-            local p    = ffi.cast('uint8_t*', section.va)
-            local last = section.size - n
-            for i = 0, last do
-                -- every pattern here starts with a fixed byte, so this is a real
-                -- filter and the inner loop runs only on candidates
-                if p[i] == first then
-                    local hit = true
-                    for j = 2, n do
-                        if fixed[j] and p[i + j - 1] ~= bytes[j] then hit = false break end
-                    end
-                    if hit then
-                        if found then error('ambiguous', 0) end
-                        found = section.va + i
-                    end
-                end
-            end
-        end)
-        if not ok then
-            return nil, (err == 'ambiguous') and 'more than one match' or ('scan faulted: ' .. tostring(err))
-        end
+    -- one pointer per section, indexed by offset (an absolute index on a
+    -- null-based pointer would wrap above 2 GB on 32-bit LuaJIT). A fault in
+    -- the middle of a section is caught here rather than taking the script down.
+    local function view(section)
+        local p = ffi.cast('uint8_t*', section.va)
+        return function(i) return p[i] end
     end
-
-    if not found then return nil, 'no match' end
-    return found
+    local ok, found, why = pcall(pacingM.find, view, scanRanges(base), bytes, fixed)
+    if not ok then return nil, 'scan faulted: ' .. tostring(found) end
+    return found, why
 end
 
 -- Resolve one samp.dll symbol: signature scan first, offset table second.
@@ -961,6 +1018,7 @@ local defaults = {
         enable = true,
         maxFPS = 500,
         lowCpu = true,
+        uiScale = 1.0,   -- the Interface tab's menu scale
     },
     window = {
         pos = {x = resX / 2, y = resY / 2},
@@ -987,6 +1045,30 @@ local defaults = {
 
 local autofps = deepCopy(defaults)
 
+--[[
+    config/autofps/settings.json, the set every mod builds. The ranges are what
+    the sliders can set - a hand-edited file is clamped back inside them, and
+    the window is kept on THIS screen (a file written at 2560x1440 would park
+    it off-screen at 1280x720) - and the frame rates are whole numbers.
+]]
+-- the release (akacross.updater), made below with the chat helper
+local release
+local cfg = configM.open('autofps')
+cfg:register('settings', autofps, {schema = {version = 1,
+    ranges = (function()
+        local r = {['settings.maxFPS'] = {MIN_FPS, MAX_FPS}, ['settings.uiScale'] = {0.5, 2.0}, ['window.pos.x'] = {0, resX}, ['window.pos.y'] = {0, resY}}
+        for key in pairs(defaults.limits) do r['limits.' .. key] = {MIN_FPS, MAX_FPS + 1} end
+        return r
+    end)(),
+    conform = function(t)
+        t.settings.maxFPS = math.floor(t.settings.maxFPS + 0.5)
+        for key, value in pairs(t.limits) do t.limits[key] = math.floor(value + 0.5) end
+    end}})
+-- The binds: the Menu key only, which the bind set adds (unbound).
+local Keybinds = {}
+cfg:register('keybinds', Keybinds, {clear = hotkeysM.clearSaved, schema = {version = 1}})
+cfg:autosave{quiet = 2000}
+
 local function clampNumber(value, fallback, lo, hi)
     value = tonumber(value)
     if not value or value ~= value then return fallback end -- nil or NaN
@@ -1010,6 +1092,7 @@ local function sanitizeConfig(raw)
     if settings.enable ~= nil then cfg.settings.enable = settings.enable and true or false end
     if settings.lowCpu ~= nil then cfg.settings.lowCpu = settings.lowCpu and true or false end
     cfg.settings.maxFPS = math.floor(clampNumber(settings.maxFPS, defaults.settings.maxFPS, MIN_FPS, MAX_FPS) + 0.5)
+    cfg.settings.uiScale = clampNumber(settings.uiScale, defaults.settings.uiScale, 0.5, 2.0)
 
     local limits = type(raw.limits) == "table" and raw.limits or {}
     for key, fallback in pairs(defaults.limits) do
@@ -1042,73 +1125,40 @@ local function readConfigFile(path)
     return decoded, nil
 end
 
-local function writeConfigFile(path, config)
-    local encoded
-    local ok, err = pcall(function() encoded = encodeJson(config, true) end)
-    if not ok or type(encoded) ~= "string" then
-        return false, "encode failed: " .. tostring(err)
-    end
-
-    if not doesDirectoryExist(Paths.config) then
-        pcall(createDirectory, Paths.config)
-    end
-
-    local file = io.open(path, "w")
-    if not file then return false, "could not open file for writing" end
-
-    local written, writeErr = pcall(function()
-        file:write(encoded)
-        file:close()
-    end)
-    if not written then
-        pcall(function() file:close() end)
-        return false, "write failed: " .. tostring(writeErr)
-    end
-
-    return true
-end
-
-local function saveSettings()
-    local ok, err = writeConfigFile(Files.settings, autofps)
-    if not ok then
-        log.error("error saving config to %s: %s", Files.settings, tostring(err))
-    end
-    return ok
-end
-
 local settingsLoaded = false
+
+--- Copy `src` into `dst` without replacing the tables the set holds.
+local function mergeInto(dst, src)
+    for k, v in pairs(src) do
+        if type(v) == 'table' and type(dst[k]) == 'table' then mergeInto(dst[k], v) else dst[k] = v end
+    end
+end
 
 local function loadSettings()
     settingsLoaded = true
-
-    if doesFileExist(Files.settings) then
-        local raw, err = readConfigFile(Files.settings)
-        if raw then
-            autofps = sanitizeConfig(raw)
-            return
-        end
-
-        log.error("config unreadable (%s), starting from defaults", tostring(err))
-        -- Keep the broken file around instead of silently discarding it.
-        -- os.rename signals failure by *returning* nil, it does not raise, so
-        -- the pcall status alone says nothing - the second value is the answer.
-        local backup = Files.settings:gsub("%.[^%.\\/]+$", ".bak")
-        local renameOk, renamed = pcall(os.rename, Files.settings, backup)
-        if not renameOk or not renamed then
-            pcall(os.remove, Files.settings)
-        end
+    -- config/autofps.json was written by hand (encodeJson), which cjc cannot
+    -- read: decode it once, convert it through sanitizeConfig, keep it as
+    -- autofps.json.v1.bak.
+    local legacy
+    if not doesFileExist(cfg:path('settings')) and doesFileExist(Files.legacy) then
+        local raw, err = readConfigFile(Files.legacy)
+        if raw then legacy = sanitizeConfig(raw)
+        else log.warn("config/autofps.json unreadable (%s); starting from defaults", tostring(err)) end
     end
-
-    autofps = deepCopy(defaults)
-    saveSettings()
+    release:register(cfg)   -- config/autofps/update.json
+    cfg:load()
+    if legacy then
+        mergeInto(autofps, legacy)
+        cfg:save()
+        os.remove(Files.legacy .. '.v1.bak')
+        os.rename(Files.legacy, Files.legacy .. '.v1.bak')
+        log.info("moved config/autofps.json to config/autofps/settings.json")
+    end
 end
 
 -- ---------------------------------------------------------------------------
 -- Mode detection
 -- ---------------------------------------------------------------------------
-local MOTO_MODELS = {[461] = true, [462] = true, [463] = true, [468] = true, [521] = true,
-                     [522] = true, [523] = true, [581] = true, [586] = true}
-local BIKE_MODELS = {[481] = true, [509] = true, [510] = true}
 
 local modeNames = {
     entering  = "Entering a Vehicle",
@@ -1166,37 +1216,18 @@ end
 -- isCharOnFoot/isCharSwimming/getCurrentCharWeapon, and getModeName() ran the
 -- entire set a second time every rendered frame purely to build a window title.
 local function detectMode(ped)
-    -- 09DE is true for the whole get-in animation, and it is checked first on
-    -- purpose: partway through it the ped already reads as being in the car, so
-    -- anything below would claim the frame and the entry cap would only ever
-    -- apply for the handful of frames before that flips.
-    if isCharGettingInToACar(ped) then return "entering" end
-
-    if isCharInAnyHeli(ped)  then return "heli"  end
-    if isCharInAnyPlane(ped) then return "plane" end
-    if isCharInAnyBoat(ped)  then return "boat"  end
-
-    if isCharOnAnyBike(ped) then
-        local model = vehicleModelOf(ped)
-        if model then
-            if MOTO_MODELS[model] then return "moto" end
-            if BIKE_MODELS[model] then return "bike" end
-        end
-        -- unlisted two-wheeler (Pizzaboy, Quad): falls through to the car cap,
-        -- which is what the original ordering did too
+    -- What the game says the player is doing; the decision (and its order:
+    -- getting in first, a known two-wheeler before the car cap) is
+    -- autofps.pacing's.
+    local st = {entering = isCharGettingInToACar(ped)}
+    if not st.entering then
+        st.heli, st.plane, st.boat = isCharInAnyHeli(ped), isCharInAnyPlane(ped), isCharInAnyBoat(ped)
+        st.onBike = isCharOnAnyBike(ped)
+        if st.onBike then st.model = vehicleModelOf(ped) end
+        st.inCar, st.swimming, st.onFoot = isCharInAnyCar(ped), isCharSwimming(ped), isCharOnFoot(ped)
+        if st.onFoot then st.weapon, st.interior = getCurrentCharWeapon(ped), getActiveInterior() end
     end
-
-    if isCharInAnyCar(ped) then return "veh" end
-    if isCharSwimming(ped) then return "swim" end
-
-    if isCharOnFoot(ped) then
-        local weapon = getCurrentCharWeapon(ped)
-        if weapon == 34 then return "snipergun" end
-        if weapon == 41 then return "spraygun"  end
-        return getActiveInterior() ~= 0 and "pedint" or "ped"
-    end
-
-    return nil
+    return pacingM.mode(st)
 end
 
 local currentModeKey  = nil
@@ -1207,11 +1238,7 @@ local currentLimit    = nil   -- resolved cap for currentModeKey, nil = uncapped
 -- the hold-last-value paths below cannot disagree with the live one (the old
 -- getDesiredFrameRate returned a raw `lastLimit` that had bypassed this test).
 local function limitFor(key)
-    if not key then return nil end
-    local limit = autofps.limits[key]
-    if type(limit) ~= "number" then return nil end
-    if limit > autofps.settings.maxFPS then return nil end
-    return limit
+    return pacingM.limitFor(autofps.limits, autofps.settings.maxFPS, key)
 end
 
 -- Returns the FPS cap for the current situation (or nil for "no limit") and the
@@ -1248,9 +1275,10 @@ local new = imgui.new
     624 was measured against this mod's OWN padding and item spacing. Moving to
     akacross.style changed both slightly, which pushed the hint line under the
     bottom edge - and with NoScrollbar set, "under the edge" means invisible
-    rather than reachable. Re-measured at 648.
+    rather than reachable. Re-measured at 648, then +30 for the Limits /
+    Interface tab bar; the tab body is a child that scrolls on a short screen.
 ]]
-local WINDOW_W, WINDOW_H = 470, 648
+local WINDOW_W, WINDOW_H = 470, 678
 
 local menu = {
     initialized = new.bool(false),
@@ -1262,6 +1290,10 @@ local menu = {
     },
 }
 
+-- The bind set (akacross.hotkeys): made before main() loads the config, so it
+-- holds the shipped chords; `menu` adds the bindable Menu key (unbound).
+local bindSet = hotkeysM.set{binds = Keybinds, menu = menu.settings.window, log = log}
+
 -- Persistent widget buffers. The previous version called imgui.new.bool/int
 -- inside the draw callback, allocating thirteen fresh cdata objects every
 -- rendered frame purely to hand ImGui a value it already had.
@@ -1269,16 +1301,27 @@ local ui = {
     enable = new.bool(defaults.settings.enable),
     lowCpu = new.bool(defaults.settings.lowCpu),
     maxFPS = new.int(defaults.settings.maxFPS),
+    -- the float the app and the Interface tab hold; the config keeps a number
+    uiScale = new.float[1](defaults.settings.uiScale),
     limits = {},
 }
 for _, def in ipairs(sliderDefs) do
     ui.limits[def.limitKey] = new.int(defaults.limits[def.limitKey])
 end
 
+-- akacross.app, made with the settings window below; forward-declared because
+-- the config sync asks it to re-bake when a load moves the UI scale.
+local app
+
 local function syncUiFromConfig()
     ui.enable[0] = autofps.settings.enable
     ui.lowCpu[0] = autofps.settings.lowCpu
     ui.maxFPS[0] = autofps.settings.maxFPS
+    if math.abs(ui.uiScale[0] - (autofps.settings.uiScale or 1.0)) > 0.001 then
+        ui.uiScale[0] = autofps.settings.uiScale or 1.0
+        interfaceM.resync(ui.uiScale)
+        if app then app:requestScale() end
+    end
     for _, def in ipairs(sliderDefs) do
         ui.limits[def.limitKey][0] = autofps.limits[def.limitKey]
     end
@@ -1319,7 +1362,6 @@ end
 ]]
 local ACCENT = {0x3A / 255, 0xCF / 255, 0xDE / 255}          -- #3ACFDE
 local ACCENT_DIM = {0x1C / 255, 0x6E / 255, 0x78 / 255}      -- the resting fill, #1C6E78
-local TITLEBAR_FILL = imgui.ImVec4(0x1A / 255, 0x20 / 255, 0x29 / 255, 1.0)  -- #1A2029
 
 --[[
     The one colour the shared theme has no equivalent for: the fill behind the
@@ -1340,12 +1382,7 @@ local COL_ROW = bit.bor(
 -- so every glyph goes through icon() and degrades to nothing rather than drawing
 -- the font's fallback box. Icon strings are raw UTF-8 already; they must NOT be
 -- passed through u8 (which converts FROM CP1251) or the bytes get mangled.
-local iconsReady = false
-
-local function icon(name)
-    if not iconsReady then return "" end
-    return fa and fa["ICON_FA_" .. name] or ""
-end
+local function icon(name) return uiM.icon(name) end
 
 local MODE_ICONS = {
     entering = "SIGN_IN_ALT",
@@ -1432,55 +1469,35 @@ local function formattedAddChatMessage(message, color)
     sampAddChatMessage(("[%s] {%06x}%s"):format(shortName:upper(), color or clr.WHITE, message), clr.LIGHTBLUE)
 end
 
--- ---------------------------------------------------------------------------
--- Fonts
--- ---------------------------------------------------------------------------
--- ImGui stores the glyph-range pointer and only dereferences it when the font
--- atlas is built, which happens *after* OnInitialize returns. The old code held
--- the ranges in a function local, so the cdata was collectable while ImGui
--- still had the pointer - a genuine use-after-free waiting on a GC cycle. This
--- table keeps every range array alive for the lifetime of the script.
-local fontRangeAnchors = {}
+-- The release (akacross.updater): the offer-only update flow every mod shares -
+-- the check, the offer, /afps update, the update window, the "updated from X"
+-- notice. Its state is config/autofps/update.json; the UI half is akacross.update_ui.
+-- The in-game changelog (META-4), newest first: /afps version and the
+-- "updated to" notice read it. Player-facing lines only.
+local CHANGELOG = {
+    ["0.5.3"] = {
+        "A missing or damaged file is repaired from this version's own copy, never a newer one.",
+        "Settings moved to config/autofps/ (your old autofps.json is imported once).",
+        "Settings save themselves two seconds after you stop changing them, and when the game closes.",
+        "An Interface tab with the UI scale every akacross mod shares.",
+        "A Menu key you can bind to open this window (unbound by default).",
+        "Updates are offered, never installed on their own: Interface tab > Updates shows what an update would download, and /afps update installs it. Checking at startup is off by default.",
+        "Menus and on-screen panels redraw only when something changes or you use them, which leaves more frames for the game; /perf shows what every akacross mod costs per frame.",
+        "A key you have just bound no longer fires on the same press that bound it.",
+        "Closing the game no longer releases graphics objects into a device that is shutting down (a crash on exit).",
+        "At a large UI scale the labels are no longer cut off (\"Swimmin\", \"Sniper sc\"), and the window opens fully on screen instead of past its edge.",
+        "/afps version shows this list.",
+    },
+}
 
-local function loadFontIcons(fontSize, minRange, maxRange, path)
-    local config = imgui.ImFontConfig()
-    config.MergeMode  = true
-    config.PixelSnapH = true
-
-    local ranges = new.ImWchar[3](minRange, maxRange, 0)
-    fontRangeAnchors[#fontRangeAnchors + 1] = ranges
-
-    imgui.GetIO().Fonts:AddFontFromFileTTF(path, fontSize, config, ranges)
-end
-
-imgui.OnInitialize(function()
-    --[[
-        The theme, on the render thread because apply() writes the live ImGui
-        style. Every metric in it is in scaled pixels, and akacross.scale
-        computes its factor lazily off the display size, so there is nothing to
-        seed first - this mod has no UI-scale slider, only the automatic
-        resolution factor.
-    ]]
-    local okDpi, d = pcall(function() return imgui.GetDpiScale() end)
-    scaleM.setDpi(okDpi and d or 1.0)
-    styleM.apply(ACCENT, ACCENT_DIM)
-
-    local ok, err = pcall(function() imgui.GetIO().IniFilename = nil end)
-    if not ok then
-        log.error("could not disable imgui.ini: %s", tostring(err))
-    end
-
-    -- AddFontFromFileTTF asserts inside ImGui when handed a path that does not
-    -- exist, which takes the game down rather than the script
-    if fa and doesFileExist(Files.fawesome5) then
-        local fontOk, fontErr = pcall(loadFontIcons, 14.0, fa.min_range, fa.max_range, Files.fawesome5)
-        if fontOk then
-            iconsReady = true
-        else
-            log.error("icon font failed to load: %s", tostring(fontErr))
-        end
-    end
-end)
+release = updaterM.release{
+    changeLog = CHANGELOG,
+    label = 'Auto FPS', mod = MOD_ID, repo = REPO_URL, version = scriptVersion,
+    scriptPath = thisScriptRef.path, command = '/afps', log = log,
+    say = function(t) formattedAddChatMessage(t) end,
+    toast = function(text, kind) notification.Notification(scriptName, text, kind or 'info', 8.0) end,
+    reload = function() thisScriptRef:reload() end,
+}
 
 -- ---------------------------------------------------------------------------
 -- Settings window
@@ -1511,17 +1528,34 @@ local WINDOW_TITLE = (scriptVersion and scriptVersion ~= "")
 ]]
 local WINDOW_DISPLAY = WINDOW_TITLE:gsub('###.*$', '')
 
-local LABEL_COL_W = 142   -- left column of a slider row
-local CARD_H      = 56
-local CARD_PAD    = 14
+-- Design pixels at UI scale 1.0, scaled where they are used: raw, the label
+-- column stayed 142 px while the text doubled at 2.0 ("Swimmin", "Sniper sc",
+-- "Uncapped above" running into its box).
+local LABEL_COL_W = 142   -- left column of a slider row (at least: it grows to the widest label)
 local MAXFPS_W    = 112
 
 -- Reused every frame, so painting the card, the rules and the row highlight
 -- allocates nothing. ImGui only reads these during the call.
 local pA, pB      = imgui.ImVec2(0, 0), imgui.ImVec2(0, 0)
 local ruleSpan    = imgui.ImVec2(0, 1)
-local SPACER_XS   = imgui.ImVec2(0, 1)
 local SPACER_SM   = imgui.ImVec2(0, 4)
+scaleM.onRebuild(function() SPACER_SM.y = scaleM.f(4) end)
+
+-- The label column: the design width, or the widest row label plus a gap if
+-- that is wider (a font, a language or the 6 px floor can all make it so).
+-- Measured inside a frame, once per scale (CalcTextSize needs the atlas).
+local labelColW, labelColFor = nil, nil
+local function labelColumn()
+    local v = scaleM.version()
+    if labelColFor ~= v then
+        local w = imgui.CalcTextSize(UNCAPPED_LABEL).x
+        for _, def in pairs(defByKey) do
+            if def.rowLabel then w = math.max(w, imgui.CalcTextSize(def.rowLabel).x) end
+        end
+        labelColW, labelColFor = math.max(scaleM.f(LABEL_COL_W), w + scaleM.f(12)), v
+    end
+    return labelColW
+end
 
 local function rect(dl, x1, y1, x2, y2, col, rounding)
     pA.x, pA.y = x1, y1
@@ -1583,7 +1617,8 @@ local function drawSliderRow(key, maxFPS, avail, sliderW)
         local org = imgui.GetCursorScreenPos()
         local h   = imgui.GetFrameHeight()
         rect(imgui.GetWindowDrawList(),
-             org.x - 6, org.y - 3, org.x + avail + 6, org.y + h + 3, COL_ROW, 4)
+             org.x - scaleM.f(6), org.y - scaleM.f(3), org.x + avail + scaleM.f(6), org.y + h + scaleM.f(3),
+             COL_ROW, scaleM.f(4))
     end
 
     imgui.AlignTextToFramePadding()
@@ -1595,7 +1630,7 @@ local function drawSliderRow(key, maxFPS, avail, sliderW)
         imgui.Text(def.rowLabel)
     end
 
-    imgui.SameLine(LABEL_COL_W)
+    imgui.SameLine(labelColumn())
     imgui.SetNextItemWidth(sliderW)
     if imgui.SliderInt(def.id, value, MIN_FPS, maxFPS + 1,
                        value[0] > maxFPS and ROW_FMT_NONE or ROW_FMT_VALUE) then
@@ -1605,14 +1640,10 @@ end
 
 local drawFails = 0
 
-local function drawSettings()
-    buildLabels()
-
+local function drawLimits()
     local x0      = imgui.GetCursorPosX()
     local avail   = imgui.GetContentRegionAvail().x
-    local sliderW = avail - LABEL_COL_W
-
-    styleM.card(CARD)
+    local sliderW = avail - labelColumn()
 
     if imgui.Checkbox(ENABLE_LABEL, ui.enable) then
         autofps.settings.enable = ui.enable[0]
@@ -1640,9 +1671,9 @@ local function drawSettings()
         -- re-asserts while dragging, so resetting the stored position here would
         -- leave the config and the window the user is looking at disagreeing
         -- until the next drag. This button is about the FPS caps.
-        local keptPos = {x = autofps.window.pos.x, y = autofps.window.pos.y}
-        autofps = deepCopy(defaults)
-        autofps.window.pos = keptPos
+        local keptX, keptY = autofps.window.pos.x, autofps.window.pos.y
+        mergeInto(autofps, deepCopy(defaults))
+        autofps.window.pos.x, autofps.window.pos.y = keptX, keptY
         syncUiFromConfig()
     end
     if imgui.IsItemHovered() then
@@ -1653,8 +1684,8 @@ local function drawSettings()
 
     imgui.AlignTextToFramePadding()
     imgui.Text(UNCAPPED_LABEL)
-    imgui.SameLine(LABEL_COL_W)
-    imgui.SetNextItemWidth(MAXFPS_W)
+    imgui.SameLine(labelColumn())
+    imgui.SetNextItemWidth(scaleM.f(MAXFPS_W))
     if imgui.InputInt("##afps_maxfps", ui.maxFPS) then
         if ui.maxFPS[0] < MIN_FPS then ui.maxFPS[0] = MIN_FPS end
         if ui.maxFPS[0] > MAX_FPS then ui.maxFPS[0] = MAX_FPS end
@@ -1675,6 +1706,45 @@ local function drawSettings()
     imgui.Dummy(SPACER_SM)
     imgui.Separator()
     imgui.TextDisabled(HINT_LABEL)
+end
+
+-- The Interface tab every mod carries (akacross.interface): the menu scale
+-- behind Apply/Revert, committed by the app before the next frame.
+local INTERFACE_OPTS = {
+    uiScale = ui.uiScale,
+    onApply = function()
+        autofps.settings.uiScale = ui.uiScale[0]
+        app:requestScale()
+    end,
+    factors = {
+        {label = 'Menus', value = function() return scaleM.get() end},
+        {label = 'Resolution', value = function() return scaleM.auto() end},
+    },
+    -- the Menu key's editor row, under the scale
+    extras = function() bindSet:render() end,
+}
+
+local TABS = {'Limits', 'Interface'}
+local activeTab = 1
+local tabBody = imgui.ImVec2(0, 0)
+
+local function drawSettings()
+    buildLabels()
+    styleM.card(CARD)
+    updateUiM.banner(release)
+    activeTab = styleM.tabs(TABS, activeTab)
+    -- no footer row here, so the body takes the rest of the window
+    tabBody.y = imgui.GetContentRegionAvail().y
+    if imgui.BeginChild('##afpsTabBody', tabBody, false) then
+        if activeTab == 1 then
+            drawLimits()
+        else
+            INTERFACE_OPTS.uiScale = ui.uiScale
+            interfaceM.render(INTERFACE_OPTS)
+            updateUiM.section(release)
+        end
+    end
+    imgui.EndChild()
 end
 
 -- One predicate for "this script is drawing right now", shared by the mimgui
@@ -1707,36 +1777,27 @@ end
     the hand-rolled `windowWasOpen` comparison was doing, including for the
     titlebar X that used to slip past both save paths.
 ]]
-local screenRes = imgui.ImVec2(0, 0)
-local mousePos  = imgui.ImVec2(0, 0)
-
 -- The config stores the position as a plain {x, y} table (it is JSON), and the
 -- registry wants an ImVec2 it can move. This is the bridge: the registry drags
 -- the vector, and onClose copies it back out to the config that gets saved.
 local settingsPos = imgui.ImVec2(defaults.window.pos.x, defaults.window.pos.y)
 
--- Forward-declared: onTitleBar below closes over this name, and inside the
--- constructor call it is not yet assigned.
-local windows
-windows = windowM.new{
-    screenRes = screenRes,
-    mousePos = mousePos,
-    -- The registry's own bar, with the fill passed in: window 0.3.0 defaults it
-    -- to the ACTIVE ACCENT, which would be a solid cyan strip. This mod is
-    -- where the dark-panel-bar-plus-live-accent split came from, so it is the
-    -- last one that should get that wrong.
-    onTitleBar = function(name, title)
-        local e = windows and windows:get(name)
-        if not e then return end
-        local h = e.titlebarHeight and e.titlebarHeight[0]
-        styleM.titleBar{
-            title = title,
-            color = TITLEBAR_FILL,
-            scaledHeight = (h and h > 0) and h or nil,
-            onClose = function() e.open[0] = false end,
-        }
-    end,
+-- The UI half every mod shares (akacross.app): the boot and re-bake order, the
+-- registry with the shared #1A2029 title bar, the frame (toasts, windows,
+-- modals) and its cursor/layer wiring. `spawned` is relaxed for the same
+-- reason autobind relaxes it: the menu is usable at the login screen, and the
+-- `playing` guard already covers loading, cutscenes and no world.
+app = appM.new{
+    imgui = imgui, scale = scaleM, style = styleM, window = windowM, cursor = cursorM,
+    notification = notification, fontAtlas = fontAtlasM, icons = uiM, imguiF = imguiF,
+    name = scriptName, label = shortName:upper(), log = log,
+    alive = function() return not terminating end,
+    active = function() return menu.initialized[0] and isSampLoaded() and isSampAvailable() end,
+    accent = ACCENT, accentDim = ACCENT_DIM, uiScale = ui.uiScale,
+    cursorLog = log.scope('cursor').line,
+    notificationActive = frameActive,
 }
+local windows = app.windows
 
 windows:add(WINDOW_TITLE, {
     open = menu.settings.window,
@@ -1766,16 +1827,10 @@ windows:add(WINDOW_TITLE, {
         -- recomputing here means the pointer appears on THIS frame instead.
         cursorM.update()
     end,
-    -- ...and write the (possibly dragged) position plus the caps back on the
-    -- way out. This is the ONE save path now, so the titlebar X, the chat
-    -- command and Escape all persist identically.
+    -- ...and hand the (possibly dragged) position back on the way out. The
+    -- caps are written by the controls themselves; the autosave persists both.
     onClose = function()
         autofps.window.pos.x, autofps.window.pos.y = settingsPos.x, settingsPos.y
-        if saveSettings() then
-            notification.Notification(scriptName, "Settings saved.", "success", 5.0)
-        else
-            notification.Notification(scriptName, "Settings could not be saved; see moonloader.log.", "error", 7.0)
-        end
         cursorM.update()
     end,
     draw = function()
@@ -1789,40 +1844,8 @@ windows:add(WINDOW_TITLE, {
     end,
 })
 
-windows:buildSizes()
-scaleM.onRebuild(function() windows:buildSizes() end)
-
-local settingsFrame = imgui.OnFrame(frameActive, function()
-    local res = imgui.GetIO().DisplaySize
-    screenRes.x, screenRes.y = res.x, res.y
-    mousePos.x, mousePos.y = getCursorPos()
-    notification.RenderNotifications()
-    windows:render()
-    notification.RenderModalNotifications()
-end)
-
--- ---------------------------------------------------------------------------
--- Cursor / input / player-lock ownership (akacross.cursor)
--- ---------------------------------------------------------------------------
--- Same wiring autobind uses. The manager re-derives cursor/input/lock state
--- from the live set of open windows every frame, so there is no open/close edge
--- to miss: Escape, a window closed by its own condition, or an error mid-frame
--- can no longer strand the cursor or the player lock until reload.
---
--- Every OnFrame subscription in the script must be attached, because mimgui
--- folds HideCursor with AND across all rendering subscriptions - an unattached
--- one would force the cursor on for as long as it renders.
---
--- `spawned` is relaxed for the same reason autobind relaxes it: the settings
--- menu is usable at the login / class-selection screen, and the `playing` guard
--- already covers the case that matters (loading, cutscene, no world).
-cursorM.setup({
-    guards = { spawned = false },
-    debug  = false,
-    log    = log.scope('cursor').line,
-})
-cursorM.attach(settingsFrame)
-notification.AttachCursor(cursorM, scriptName, frameActive)
+updateUiM.attach(release, app)
+app:start()
 
 cursorM.register("autofps:settings", {
     -- exactly the predicate that decides whether the window renders, so it can
@@ -1843,6 +1866,9 @@ cursorM.register("autofps:settings", {
     message itself and closes on the KEYUP edge; reg:render() runs escapeTick.
 ]]
 function onWindowMessage(msg, wparam, lparam)
+    -- An armed rebind takes the key first (Escape included: it cancels the
+    -- rebind rather than closing the menu).
+    if bindSet:message(msg, wparam) then return end
     windowM.escapeKey(msg, wparam, lparam)
 end
 
@@ -1850,24 +1876,20 @@ end
 -- Teardown
 -- ---------------------------------------------------------------------------
 -- MoonLoader fires this for *every* script that unloads, so the identity check
--- is mandatory. `script.this` is what mimgui and akacross.cursor compare
--- against; thisScriptRef is the fallback if the `script` table is unavailable.
+-- is mandatory, against thisScriptRef like every mod.
 function onScriptTerminate(terminated, quitGame)
-    local me = (type(script) == "table" and script.this) or thisScriptRef
-    if terminated ~= me then return end
+    if terminated ~= thisScriptRef then return end
     -- Close the exit gate first: everything below can yield or fault, and
     -- the renderer must not still be drawing while it does.
     terminating = true
+    pcall(cmdM.release, quitGame)   -- our chat commands; none while the game quits
 
     targetFrameMs = nil
     endHighResTimers()
-    if not quitGame then
-        pcall(sampUnregisterChatCommand, shortName)
-    end
-    -- Only write back a config we actually read: unloading before main() got
-    -- that far would otherwise stamp defaults over a good file on disk.
+    -- Only what is pending, and only from a config that was read: unloading
+    -- before main() loaded it writes nothing. File I/O, safe on quit too.
     if settingsLoaded then
-        saveSettings()
+        pcall(function() cfg:flush() end)
     end
 end
 
@@ -1897,9 +1919,13 @@ local function tick()
 end
 
 function main()
-    if not isSampLoaded() or not isSampfuncsLoaded() then return end
+    if not isSampLoaded() then return end
+    -- the SA-MP API is SAMPFUNCS' (and it needs CLEO for its opcodes)
+    if not isSampfuncsLoaded() then log.error('SAMPFUNCS (with CLEO) is required - not starting') return end
 
     loadSettings()
+    -- a file in which every bind is empty gets the shipped chords back
+    bindSet:repair(cfg, 'keybinds')
     syncUiFromConfig()
 
     if not timerUsable then
@@ -1907,6 +1933,7 @@ function main()
     end
 
     while not isSampAvailable() do wait(100) end
+    release:start()   -- the post-update notice, then the startup check when turned on
 
     -- Deliberately after isSampAvailable(): samp.dll is fully mapped and settled
     -- by then, so the signature scan reads the real code rather than racing the
@@ -1918,14 +1945,17 @@ function main()
     end
 
     -- Just move the bool; the OnFrame edge detector does the sync/save.
-    sampRegisterChatCommand(shortName, function(params)
+    cmdM.register(shortName, function(params)
+        params = params or ""
         -- `/afps log [level|area]`: what autofps shows in chat (akacross.log)
-        local logArgs = params and params:match("^%s*[Ll][Oo][Gg]%f[%A]%s*(.-)%s*$")
+        local logArgs = params:match('^%s*[Ll][Oo][Gg]%f[%A]%s*(.-)%s*$')
         if logArgs then log.reply(logArgs, "/" .. shortName .. " log") return end
+        if release:command(params) then return end   -- /afps update
         menu.settings.window[0] = not menu.settings.window[0]
     end)
 
     menu.initialized[0] = true
+    log.info("ready - /afps, /afps update, /afps log")
 
     formattedAddChatMessage(("%s has loaded successfully! {%06x}Type /%s to adjust fps limits.")
         :format(scriptVersion, clr.GREY, shortName))
@@ -1933,13 +1963,21 @@ function main()
     if not timerUsable then
         formattedAddChatMessage("High-resolution timer unavailable - FPS limiting is off.", clr.RED)
     end
+    -- a config file the schema had to reset was backed up first; say where
+    for _, note in ipairs(cfg:notes()) do formattedAddChatMessage(note, clr.YELLOW) end
 
-    -- The mode only has to be re-derived a few times a second; the old loop ran
-    -- the full detection every single frame. A pcall here means a transient
-    -- opcode failure reports itself instead of killing the script.
+    -- The mode only has to be re-derived a few times a second (TICK_MS); the
+    -- loop itself runs every frame because a bind press lasts one. A pcall here
+    -- means a transient opcode failure reports itself instead of killing the
+    -- script.
+    local nextTick = 0
     while true do
-        wait(TICK_MS)
-        if timerUsable then
+        wait(0)
+        bindSet:poll()
+        cfg:poll(getGameTimer())
+        local now = os.clock()
+        if timerUsable and now >= nextTick then
+            nextTick = now + TICK_MS / 1000
             local ok, err = pcall(tick)
             if not ok then
                 tickFails = tickFails + 1

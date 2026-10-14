@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.4
+
+Shared-runtime catch-up: autofps stays out of the way of open.mp's in-game server browser.
+
+- **Hidden while open.mp's in-game server browser (F9) is open**, so nothing draws over it; it comes back when the browser closes. Without open.mp nothing changes.
+
 ## 0.5.3
 
 Settings move to `config/autofps/`, an Interface tab, and labels that fit at any UI scale.

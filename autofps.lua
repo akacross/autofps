@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: GPL-3.0-or-later
 script_name("autofps")
 script_description("Per-activity FPS limiter: separate caps for on foot, driving, flying, boating, swimming and aiming.")
-script_version("0.5.3")
+script_version("0.5.4")
 script_authors("akacross")
 script_url("https://gitlab.com/akacross/autofps")
 
@@ -73,7 +73,7 @@ local DEPENDENCIES = {
 local OWN_FILES = {
     'akacross/cursor.lua', 'akacross/deps.lua', 'akacross/hash.lua', 'akacross/imgui_funcs.lua',
     'akacross/log.lua', 'akacross/notifications.lua', 'akacross/overlay_client.lua',
-    'akacross/scale.lua', 'akacross/style.lua', 'akacross/window.lua',
+    'akacross/scale.lua', 'akacross/style.lua', 'akacross/window.lua', 'akacross/omp_browser.lua',
     'akacross/carbJsonConfig.lua', 'akacross/config.lua',
     'akacross/app.lua', 'akacross/font_atlas.lua', 'akacross/fonts.lua', 'akacross/interface.lua',
     'akacross/ui.lua',
@@ -1475,6 +1475,9 @@ end
 -- The in-game changelog (META-4), newest first: /afps version and the
 -- "updated to" notice read it. Player-facing lines only.
 local CHANGELOG = {
+    ["0.5.4"] = {
+        "Hidden while open.mp's in-game server browser (F9) is open, so nothing draws over it; it comes back when the browser closes.",
+    },
     ["0.5.3"] = {
         "A missing or damaged file is repaired from this version's own copy, never a newer one.",
         "Settings moved to config/autofps/ (your old autofps.json is imported once).",

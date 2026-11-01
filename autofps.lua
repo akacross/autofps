@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: GPL-3.0-or-later
 script_name("autofps")
 script_description("Per-activity FPS limiter: separate caps for on foot, driving, flying, boating, swimming and aiming.")
-script_version("0.5.5")
+script_version("0.5.6")
 script_authors("akacross")
 script_url("https://gitlab.com/akacross/autofps")
 
@@ -20,27 +20,14 @@ local MOD_ID        = 'autofps'
 local REPO_URL      = 'https://gitlab.com/akacross/autofps'
 local RELEASE_REF   = 'v' .. scriptVersion
 
--- Exit gate. Set true in onScriptTerminate so the OnFrame draw callback stops
--- before the D3D teardown. docs/CRASH_ANALYSIS.md step 0 (the #7/#8/#9 family):
--- the fault fires on a plain /q quit, drawing into a device that is being
--- released, so a renderer that keeps running through teardown is the exposure.
--- carbCrosshair.lua:824 is the reference implementation.
+-- Exit gate: set in onScriptTerminate so the draw callback stops before the D3D
+-- teardown (docs/CRASH_ANALYSIS.md step 0).
 local terminating = false
 
 -- ---------------------------------------------------------------------------
 -- Dependencies
 -- ---------------------------------------------------------------------------
--- Every module is pcall'd, and a missing *required* one aborts the script with
--- one readable line instead of letting the first field access on a nil module
--- blow up somewhere far from the cause.
---
--- 'moonloader' is loaded purely for its side effect: it copies the VK_* virtual
--- key constants into _G (lib/moonloader.lua).
---
--- `windows.message` and `encoding` are NOT here any more: the first was only
--- ever read by the hand-rolled Escape handler that akacross.window replaced,
--- and the second only by a `u8` that nothing called once the window title
--- stopped being rebuilt per mode.
+-- 'moonloader' is loaded for its side effect: the VK_* constants in _G.
 local DEPENDENCIES = {
     {name = 'moonloader',        var = 'moonloader'},
     {name = 'ffi',               var = 'ffi'},
@@ -66,120 +53,107 @@ local DEPENDENCIES = {
     {name = 'akacross.hotkeys',  var = 'hotkeysM'},   -- the bind set (editor: akacross.keybinds)
 }
 
--- Self-heal list: every file of the release closure that is ours to serve,
--- fetched by deps when absent (lib/akacross/test/entry_check.lua checks it is
--- complete). Third-party libraries are not ours to redistribute and stay out.
--- Not DEPENDENCIES, whose order is the require sequence.
-local OWN_FILES = {
-    'akacross/cursor.lua', 'akacross/deps.lua', 'akacross/hash.lua', 'akacross/imgui_funcs.lua',
-    'akacross/log.lua', 'akacross/notifications.lua', 'akacross/overlay_client.lua',
-    'akacross/scale.lua', 'akacross/style.lua', 'akacross/window.lua', 'akacross/omp_browser.lua',
-    'akacross/carbJsonConfig.lua', 'akacross/config.lua',
-    'akacross/app.lua', 'akacross/font_atlas.lua', 'akacross/fonts.lua', 'akacross/interface.lua',
-    'akacross/ui.lua',
-    'akacross/hotkeys.lua', 'akacross/keybinds.lua',
-    'akacross/update_ui.lua', 'akacross/updater.lua',
-    'akacross/commands.lua',
-    'akacross/perf.lua', 'akacross/perf_host.lua',   -- /perf, every mod at once
-    'autofps/pacing.lua',
-}
-
 -- ---------------------------------------------------------------------------
 -- Bootstrap (BOOT-2/3): the same bytes in every mod - only the identity locals
--- (MOD_ID, REPO_URL, RELEASE_REF), DEPENDENCIES and OWN_FILES above it differ.
+-- (MOD_ID, REPO_URL, RELEASE_REF) and DEPENDENCIES above it differ. All it can
+-- leave to the shared runtime is deps.boot (sync this release's manifest,
+-- repair, load); what stays here fetches lib/akacross/deps.lua itself when it
+-- is missing or too old to boot. Natives only: it repairs what it would import.
 -- lib/akacross/test/entry_check.lua fails any entry whose copy has drifted.
 -- ---------------------------------------------------------------------------
-
--- Pinned to THIS release's tag, never a branch. A repair restores the bytes the
--- installed version shipped; fetching a missing file from main would install
--- newer code nobody asked for, which is an update - and updates are offered,
--- never pushed.
-local LIB_URL = REPO_URL .. '/-/raw/' .. RELEASE_REF .. '/lib/'
-
--- Stage zero: fetch deps.lua itself when it is the file that is missing or too
--- old to run deps.prepare. Natives only - it repairs the thing it would import.
 local function bootstrapDeps()
-    if type(lua_thread) ~= 'table' or type(downloadUrlToFile) ~= 'function' then
-        return false
-    end
-    local path = getWorkingDirectory() .. '\\lib\\akacross\\deps.lua'
-    local probe = io.open(path, 'rb')
-    local text = probe and probe:read('*a') or ''
-    if probe then probe:close() end
-    if text:find('function deps.prepare', 1, true) then return false end
-    if #text > 0 then
-        -- an old copy is replaced at most once per version: a tag still
-        -- serving it must not be refetched every launch
-        local markerDir = getWorkingDirectory() .. '\\config\\' .. MOD_ID
-        local mf = io.open(markerDir .. '\\.depsboot', 'rb')
-        local seen = mf and mf:read('*a')
-        if mf then mf:close() end
-        if seen == scriptVersion then return false end
-        createDirectory(markerDir)
-        mf = io.open(markerDir .. '\\.depsboot', 'wb')
-        if mf then mf:write(scriptVersion); mf:close() end
-    end
+    if type(lua_thread) ~= 'table' or type(downloadUrlToFile) ~= 'function' then return false end
+    local wd = getWorkingDirectory()
+    local path = wd .. '\\lib\\akacross\\deps.lua'
+    local f = io.open(path, 'rb')
+    local text = f and f:read('*a') or ''
+    if f then f:close() end
+    if text:find('function deps.boot', 1, true) then return false end
 
-    print('[' .. shortName:upper() .. '] lib/akacross/deps.lua is ' .. (#text > 0 and 'too old' or 'missing') .. ' - fetching it, then repairing the rest')
-    createDirectory(getWorkingDirectory() .. '\\lib')
-    createDirectory(getWorkingDirectory() .. '\\lib\\akacross')
-    local staging = path .. '.new'
-    os.remove(staging)
-    downloadUrlToFile(LIB_URL .. 'akacross/deps.lua', staging, function(_, status)
-        if status == 6 then
+    -- this release's manifest, for THIS version only: it names deps.lua's URL
+    -- (the shared runtime's tag the release was built with)
+    local function manifestAt(file)
+        local h = io.open(file, 'rb')
+        local chunk = h and loadstring(h:read('*a') or '')
+        if h then h:close() end
+        if not chunk then return nil end
+        local ok, m = pcall(setfenv(chunk, {}))
+        return ok and type(m) == 'table' and m.version == scriptVersion and type(m.files) == 'table' and m or nil
+    end
+    -- download, prove it, install, reload
+    local function fetch(url, target, proven)
+        local staging = target .. '.new'
+        createDirectory(target:match('^(.*)\\'))
+        os.remove(staging)
+        downloadUrlToFile(url, staging, function(_, status)
+            if status ~= 6 then return end
             lua_thread.create(function()
                 wait(750)   -- status 6 fires before the handle closes
-                if not loadfile(staging) then os.remove(staging) return end
-                os.remove(path)
-                if not os.rename(staging, path) then
+                if not proven(staging) then os.remove(staging) return end
+                os.remove(target)
+                if not os.rename(staging, target) then
                     -- Wine/Windows: rename fails while any handle is open
                     local src = io.open(staging, 'rb')
-                    local dst = src and io.open(path, 'wb')
+                    local dst = src and io.open(target, 'wb')
                     if dst then dst:write(src:read('*a')); dst:close() end
                     if src then src:close() end
                     os.remove(staging)
                 end
                 thisScriptRef:reload()
             end)
-        end
-    end)
+        end)
+    end
+
+    local say = '[' .. shortName:upper() .. '] lib/akacross/deps.lua is ' .. (#text > 0 and 'too old' or 'missing')
+    local manifestPath = wd .. '\\lib\\' .. MOD_ID .. '\\manifest.lua'
+    local m = manifestAt(manifestPath)
+    if not m then
+        print(say .. " - fetching this release's manifest to find it")
+        fetch(REPO_URL .. '/-/raw/' .. RELEASE_REF .. '/lib/' .. MOD_ID .. '/manifest.lua', manifestPath, manifestAt)
+        return true
+    end
+    local spec = m.files['akacross/deps.lua']
+    local url = type(spec) == 'table' and type(spec.url) == 'string' and spec.url:find('^https://') and spec.url
+    if not url then return false end
+    if #text > 0 then
+        -- an old copy is replaced at most once per version: a tag still
+        -- serving it must not be refetched every launch
+        local marker = wd .. '\\config\\' .. MOD_ID .. '\\.depsboot'
+        local mf = io.open(marker, 'rb')
+        local seen = mf and mf:read('*a')
+        if mf then mf:close() end
+        if seen == scriptVersion then return false end
+        createDirectory(wd .. '\\config\\' .. MOD_ID)
+        mf = io.open(marker, 'wb')
+        if mf then mf:write(scriptVersion); mf:close() end
+    end
+    print(say .. ' - fetching it, then repairing the rest')
+    fetch(url, path, function(file) return loadfile(file) ~= nil end)
     return true
 end
-
 if bootstrapDeps() then
     function main() wait(-1) end
     return
 end
 
--- Everything after stage zero is deps.prepare: sync against this release's
--- manifest (fetched once when absent), self-heal missing files, then load
--- DEPENDENCIES in order. `repairing` means a download is under way and the
--- script reloads when it lands, so this instance parks.
+-- deps.boot: sync against this release's manifest (fetched once when absent),
+-- repair what is missing, then load DEPENDENCIES in order. `repairing` means a
+-- download is under way and the script reloads when it lands, so this
+-- instance parks; a failed load has printed what is missing and installed a
+-- main() that repeats it in chat - a module cannot end the chunk that called it.
 local okDeps, deps = pcall(require, 'akacross.deps')
-if not (okDeps and type(deps) == 'table' and deps.prepare) then
+if not (okDeps and type(deps) == 'table' and deps.boot) then
     print('[' .. shortName:upper() .. '] cannot start - lib/akacross/deps.lua is unavailable')
     return
 end
-local modules, depReport, repairing = deps.prepare{
-    label        = shortName:upper(),
-    mod          = MOD_ID,
-    version      = scriptVersion,
-    manifestUrls = {   -- this version's manifest only; deps rejects any other version
-        LIB_URL .. MOD_ID .. '/manifest.lua',
-    },
-    files        = OWN_FILES,
-    baseUrl      = LIB_URL,
-    markerDir    = getWorkingDirectory() .. '\\config\\' .. MOD_ID,
-    reinstallUrl = REPO_URL .. '/-/releases',
-    reload       = function() thisScriptRef:reload() end,
-    dependencies = DEPENDENCIES,
+local modules, depReport, repairing = deps.boot{
+    mod = MOD_ID, repo = REPO_URL, ref = RELEASE_REF, version = scriptVersion,
+    label = shortName:upper(), script = thisScriptRef, dependencies = DEPENDENCIES,
 }
 if repairing then
     function main() wait(-1) end
     return
 end
--- deps.load has already printed what is missing and installed a main() that
--- repeats it in chat; a module cannot abort the chunk that required it.
 if not depReport.ok then return end
 
 local ffi      = modules.ffi
@@ -201,8 +175,7 @@ local updaterM   = modules.updaterM
 local updateUiM  = modules.updateUiM
 local hotkeysM = modules.hotkeysM
 
--- The script's logger (akacross.log): errors and warnings to moonloader.log,
--- info and above to logs\akacross.log as well, shared with the other mods.
+-- The script's logger (akacross.log).
 local logM = modules.logM
 local cmdM = modules.cmdM
 local pacingM = modules.pacingM
@@ -223,10 +196,7 @@ local Files = {
     legacy    = ("%s%s.json"):format(Paths.config, scriptName),
 }
 
--- Only the colours this script actually prints with. The old 60-entry palette
--- plus its two derived tables (clrRGBA / imguiRGBA) were dead weight - nothing
--- read either of them, and clrRGBA was built by calling joinARGB(a,r,g,b) with
--- the arguments in (r,g,b,a) order, so its contents were wrong anyway.
+-- Only the colours this script prints with.
 local clr = {
     WHITE     = 0xFFFFFF,
     GREY      = 0xAFAFAF,
@@ -258,22 +228,9 @@ end
 -- ---------------------------------------------------------------------------
 -- FFI: high resolution timing
 -- ---------------------------------------------------------------------------
--- Everything unused is gone from the cdef block. What was there before carried
--- real hazards rather than just noise:
---
---   * `void Sleep(unsigned long)` was declared *cdecl*. Sleep is __stdcall, and
---     on x86 the callee pops the arguments; calling it through a cdecl ctype
---     makes the caller pop them a second time and walks the stack pointer. It
---     happened to be harmless only because nothing ever called it - this file
---     now does, so the declaration had to be correct.
---   * `typedef unsigned int uint16; typedef unsigned int uint8;` - both 32 bit,
---     both wrong, both unreferenced.
---   * D3DPRESENT_PARAMETERS / IDirect3DDevice9 / HRESULT / the three stub enums
---     were never referenced by anything.
---
--- The counter type is named afps_counter_t rather than LARGE_INTEGER so that a
--- cdef collision with another module loaded into this Lua state is impossible.
--- Only QuadPart is ever read, so the layout is a plain int64 by design.
+-- Sleep is __stdcall (a cdecl declaration would pop its argument twice). The
+-- counter type is afps_counter_t, not LARGE_INTEGER, so no other module's cdef
+-- can collide; only QuadPart is read, so it is a plain int64.
 local kernel32, winmm
 local counterBuf
 local msPerTick   = 0
@@ -301,12 +258,9 @@ do
         if not ok then winmm = nil end
     end
 
-    -- Separate block on purpose. VirtualAlloc is a common declaration and some
-    -- other module in this state may already have it; a redefinition error here
-    -- must not take the timing cdefs above down with it. Whether the cdef
-    -- succeeds or fails as "already declared", the symbol is callable either way,
-    -- so the result is deliberately not checked -- buildStrafeStub pcalls the
-    -- actual call instead.
+    -- A separate block: VirtualAlloc may already be declared in this state, and
+    -- that error must not take the timing cdefs with it. The symbol is callable
+    -- either way; buildStrafeStub pcalls the call.
     pcall(ffi.cdef, [[
         void* __stdcall VirtualAlloc(void* lpAddress, uint32_t dwSize,
                                      uint32_t flAllocationType, uint32_t flProtect);
@@ -317,8 +271,8 @@ do
         if ok and freqBuf then
             local queried = pcall(kernel32.QueryPerformanceFrequency, freqBuf)
             local frequency = queried and tonumber(freqBuf.QuadPart) or 0
-            -- frequency == 0 would turn every timestamp into inf/nan and every
-            -- comparison in the wait loop into a hang
+            -- frequency == 0 would make every timestamp inf/nan and the wait
+            -- loop a hang.
             if frequency and frequency > 0 then
                 msPerTick   = 1000 / frequency
                 counterBuf  = ffi.new("afps_counter_t")
@@ -328,11 +282,8 @@ do
     end
 end
 
--- Hot path: no pcall, no allocation. counterBuf is a single module-scoped cdata
--- (the old get_current_ms() allocated a fresh LARGE_INTEGER on *every* call,
--- including every iteration of the busy-wait, which is where most of this
--- script's garbage came from). LuaJIT passes an aggregate cdata to a pointer
--- parameter by address, so the struct is handed over directly.
+-- Hot path: no pcall, no allocation (one module-scoped counter buffer, passed by
+-- address).
 local function nowMs()
     kernel32.QueryPerformanceCounter(counterBuf)
     return tonumber(counterBuf.QuadPart) * msPerTick
@@ -351,27 +302,19 @@ local function endHighResTimers()
     timerPeriodSet = false
 end
 
--- Wait until `deadline` (absolute, from nowMs()).
---
--- lowCpu splits the wait in two: sleep the bulk of it (timeBeginPeriod(1) gets
--- Sleep down to ~1ms granularity) and spin only the last SPIN_MARGIN_MS. The
--- old perfect_sleep() spun the whole interval, which pins a core at 100% for
--- however long the cap asks for - at a 60 FPS cap that is roughly 90% of every
--- frame spent burning CPU. Pacing accuracy is unchanged because the spin still
--- owns the final approach.
---
--- Both loops are bounded: nowMs() is monotonic and the caller clamps `deadline`
--- to MAX_SLEEP_MS ahead, so neither can run away.
+-- Wait until `deadline` (absolute, from nowMs()). lowCpu sleeps the bulk
+-- (timeBeginPeriod(1) gives ~1ms Sleep) and spins only the last SPIN_MARGIN_MS,
+-- so a cap does not pin a core; the spin keeps the accuracy. Both loops are
+-- bounded: nowMs() is monotonic and the caller clamps `deadline` to
+-- MAX_SLEEP_MS ahead.
 local function waitUntil(deadline, lowCpu)
     if lowCpu then
-        -- Raised lazily, and only in the mode that actually calls Sleep. A pure
-        -- spin does not need it, and timeBeginPeriod is a process-wide setting -
-        -- worth not touching at all when it buys nothing.
+        -- Raised lazily, only in the mode that sleeps: timeBeginPeriod is
+        -- process-wide.
         beginHighResTimers()
         while true do
-            -- floor, and bail out below a whole millisecond: Sleep takes an
-            -- integer, so a fractional remainder would truncate to Sleep(0) and
-            -- turn this into a syscall-per-iteration spin
+            -- Floored, and nothing below a whole millisecond: Sleep takes an
+            -- integer, and Sleep(0) per iteration is a syscall spin.
             local coarse = math.floor(deadline - nowMs() - SPIN_MARGIN_MS)
             if coarse < 1 then break end
             kernel32.Sleep(coarse)
@@ -383,16 +326,14 @@ end
 -- ---------------------------------------------------------------------------
 -- Frame limiter
 -- ---------------------------------------------------------------------------
--- targetFrameMs is the milliseconds-per-frame the limiter is holding, or nil
--- for "uncapped". Keeping it pre-divided means onD3DPresent does no arithmetic
--- on config tables and cannot index a nil settings table mid-frame.
+-- The milliseconds per frame being held, or nil for uncapped (pre-divided, so
+-- onD3DPresent does no config arithmetic).
 local targetFrameMs = nil
 local lastPresentMs = 0
 local lowCpuMode    = true
 
--- The `timerUsable` test is what keeps onD3DPresent's fast path honest: it is
--- the only thing that can set targetFrameMs to a number, so nowMs() can never
--- be reached with a nil kernel32 or a nil counter buffer.
+-- `timerUsable` is the only way targetFrameMs becomes a number, so nowMs() is
+-- never reached without kernel32 and the counter buffer.
 local function applyLimit(fps)
     fps = tonumber(fps)
     if not timerUsable or not fps or fps ~= fps or fps < MIN_LIMIT_FPS then
@@ -411,11 +352,8 @@ function onD3DPresent()
     local last = lastPresentMs
     if last > 0 then
         local elapsed = now - last
-        -- QPC can read slightly backwards across cores on some older systems.
-        -- The previous version measured with timeGetTime(), a DWORD that wraps
-        -- every 49.7 days: one wrap made `elapsed` hugely negative and asked
-        -- for a sleep of the same magnitude, i.e. a hung game. Both the clamp
-        -- below and MAX_SLEEP_MS exist so no reading can produce a long stall.
+        -- QPC can read slightly backwards across cores on older systems; the
+        -- clamp and MAX_SLEEP_MS keep any reading from becoming a long stall.
         if elapsed < 0 then elapsed = 0 end
         if elapsed < frameMs then
             local sleepMs = frameMs - elapsed
@@ -429,14 +367,9 @@ end
 -- ---------------------------------------------------------------------------
 -- Clearing the way: SA-MP's frame cap and GTA's frame delay
 -- ---------------------------------------------------------------------------
--- The limiter above cannot pace anything the game is already pacing. Two other
--- throttles have to go first, and both used to live in fixes.lua -- they are
--- here now because this is the script that owns frame pacing.
---
--- Both are 1:1 ports of what crashes.asi does (crashes/quickload.cpp,
--- disableFPSLock + FPSStrafeHook, and sampPatches.frameSleepOff2). Neither is
--- "NOP the sleeps", which is what the circulated FPS-unlock snippets do and what
--- fixes.lua did until this moved.
+-- The limiter cannot pace what the game already paces. Both throttles are 1:1
+-- ports of crashes.asi (crashes/quickload.cpp: disableFPSLock +
+-- FPSStrafeHook, and sampPatches.frameSleepOff2), not "NOP the sleeps".
 --
 -- SA-MP'S FRAME LIMITER  (DL-R1 samp.dll+0xA1A30; the offsets below are
 -- byte-identical on R1, R3-1 and R5 -- verified against all four DLLs)
@@ -463,60 +396,26 @@ end
 --   +0x15D   fpslimit arm      Sleep(1000/fpslimit - elapsed - 1)
 --   +0x182   default arm       Sleep(10 - elapsed)      ; the 100 fps cap
 --
--- WHY NOT JUST NOP THE THREE SLEEPS
--- ---------------------------------
--- Because the measure arm keeps running, and it keeps writing 50/fps over
--- CTimer::ms_fTimeStep every 250 ms -- a value computed from `frames*4 - 4` and
--- then held constant across the whole next window while the real frame times are
--- now unbounded. Uncapped frame rate plus SA-MP's own timestep on top of GTA's is
--- what makes strafing run at the wrong speed. crashes' hook is literally named
--- FPSStrafeHook for this reason. It also matters here specifically: this script
--- decides the frame rate, so letting SA-MP keep deriving a timestep from a
--- measured FPS it no longer controls is exactly backwards.
+-- NOPing the sleeps alone leaves the measure arm writing 50/fps over
+-- CTimer::ms_fTimeStep every 250 ms while frame times are unbounded: wrong
+-- strafing speed (crashes' FPSStrafeHook). So:
+--  1. A 7-byte jmp at +0x0C into a stub that reads GTA's Frame Limiter
+--     setting (0xBA6794) every frame: OFF -> +0x15, the init arm (no
+--     measuring, no timestep write, returns before any sleep); ON -> +0x11,
+--     stock. The jmp eats +0x0C..+0x12, so +0x11 is NOPs: the `jne` at +0x13
+--     runs on the flags of the STUB's compare (ZF clear when the setting is
+--     on). That compare is load-bearing - keep the flags as they are.
+--  2. NOP the ms_fTimeStep store at +0x1A (ms_fTimeStepNonClipped at +0x1F
+--     keeps writing 1.0f, as with crashes).
+--  3. NOP the +0x182 `push edx; call [Sleep]`. crashes' own 00/90 write there
+--     is recognised and left alone.
+--  4. `push 1` -> `push 0` in SA-MP's FrameSleepStub (samp+0xA2201 on DL),
+--     spliced over GTA's `call 0x561A80` at 0x53E930: a fourth throttle.
 --
--- WHAT THIS DOES INSTEAD
--- ----------------------
---  1. A 7-byte jmp at +0x0C into a stub that, every frame, reads GTA's in-game
---     Frame Limiter setting (0xBA6794) and dispatches:
---       setting OFF -> +0x15, the init arm, every frame. No frame counting, no
---                      FPS measurement, no timestep write, and it returns before
---                      reaching any of the three sleeps.
---       setting ON  -> +0x11, so the stock measure arm runs, cap and all.
---     Note what the "on" target really is. The 7-byte jmp is `E9 <rel32>` plus
---     two NOPs, so it eats +0x0C..+0x12 -- and +0x11 is `85 C0`, the very
---     `test eax, eax` being jumped back to. It is NOPs by the time anything
---     lands there. What actually drives the `jne` at +0x13 is the flags left by
---     the stub's own compare: the "on" path is only taken when the setting byte
---     is non-zero, so ZF is clear, so the jne is taken and control reaches the
---     measure arm at +0x41. The lost `mov eax, ds:lastRecalcTick` never mattered
---     for the same reason. crashes works exactly this way -- its `popad` does
---     not restore EFLAGS either -- but the dependency is easy to miss, so: the
---     stub's compare is load-bearing, do not "tidy" it into something that
---     leaves flags in another state.
---  2. NOP the ms_fTimeStep store at +0x1A, so even the init arm leaves GTA's own
---     per-frame timestep alone. ms_fTimeStepNonClipped at +0x1F is left writing
---     1.0f -- that is what crashes leaves as well.
---  3. Disable the +0x182 sleep. crashes writes 00 at +0x182 and 90 at +0x184,
---     which does not decode to anything sane; it gets away with it because that
---     arm is only reachable when the Frame Limiter setting is off, and the hook
---     has already returned by then. This port NOPs the whole `push edx; call
---     [Sleep]` pair instead -- same effect, and no garbage left behind if the
---     hook is ever removed. crashes' exact bytes are still recognised, so an
---     install where crashes.asi got there first is reported, not fought over.
---  4. `push 1` -> `push 0` in SA-MP's Sleep stub (FrameSleepStub, samp+0xA2201 on
---     DL). SA-MP splices that stub over the `call 0x561A80` at gta_sa 0x53E930,
---     inside GTA's own frame-limiter spin, so it is a fourth throttle and it sits
---     ~0x7D8 bytes past the function above.
---
--- The in-game Frame Limiter option therefore becomes the switch: on = stock SA-MP
--- behaviour, off = uncapped and this script's limiter is the only thing pacing
--- frames. GTA's own 14 ms frame delay is a separate throttle in gta_sa.exe --
--- see removeGtaFrameDelay below.
---
--- COEXISTENCE: crashes.asi does all of the SA-MP half itself when crashes.cfg has
--- `fpslimit 1`, and it loads long before MoonLoader. If the hook is already in
--- place this reports it and touches nothing -- writing a second jmp over the
--- first would send crashes' stub into orphaned bytes.
+-- The in-game Frame Limiter option is the switch: on = stock SA-MP, off =
+-- uncapped and this limiter alone. GTA's own 14 ms delay is
+-- removeGtaFrameDelay's. With crashes.asi (`fpslimit 1`, loaded before
+-- MoonLoader) already hooked, this reports it and touches nothing.
 local FRAME_LIMITER_PREF = 0xBA6794   -- CMenuManager::m_bFrameLimiter
 
 local FL_HOOK          = 0x0C   -- mov eax, ds:lastRecalcTick + test eax,eax
@@ -544,11 +443,9 @@ local FL_SHAPE = {
 }
 local FL_SHAPE_ORDER = {0x00, FL_HOOK, FL_RESUME_ON, FL_INIT_ARM, FL_TIMESTEP}
 
--- samp.dll RVAs, the second source after the scan below. Only the two
--- symbols this script writes to -- fixes.lua keeps its own table for the F1,
--- radar and debug-label sites it still owns, so neither table repeats the other.
--- All eight values verified by scanning the actual DLLs (R1 1d22eaa2,
--- R3-1 08cf4166, R5 5ba5f0be, DL 449e4f98).
+-- samp.dll RVAs, the fallback after the scan: only the two symbols written here
+-- (fixes.lua keeps its own). Verified against the DLLs (R1 1d22eaa2, R3-1
+-- 08cf4166, R5 5ba5f0be, DL 449e4f98).
 local sampFallback = {
     FrameLimiter   = {DLR1 = 0xA1A30, R1 = 0x9D170, R3 = 0xA14E0, R5 = 0xA1C10},
     FrameSleepStub = {DLR1 = 0xA2201, R1 = 0x9D8F1, R3 = 0xA1CB1, R5 = 0xA23E1},
@@ -559,8 +456,7 @@ local function sampVersionTag()
                       [0xCC4D0] = "R3",   [0xCBCB0]  = "R4", [0xCBC90]  = "R5"}
     local base = getModuleHandle("samp.dll")
     if not base or base == 0 then return "unknown" end
-    -- e_lfanew and AddressOfEntryPoint are both DWORDs, so read them as uint32_t
-    -- rather than long (32-bit only because this happens to be a 32-bit process).
+    -- e_lfanew and AddressOfEntryPoint are DWORDs: read as uint32_t.
     local ok, tag = pcall(function()
         local e_lfanew = ffi.cast("uint32_t*", base + 60)[0]
         local entry    = ffi.cast("uint32_t*", base + e_lfanew + 40)[0]
@@ -569,35 +465,29 @@ local function sampVersionTag()
     return (ok and tag) or "unknown"
 end
 
--- Signatures for the same two symbols, so a build with no table entry still gets
--- patched and this script needs nothing outside itself. lib/signature_scanner is
--- deliberately NOT used: it is a general-purpose module with a cache file and a
--- log of its own, and two patterns over one section does not justify the coupling
--- (or a second script writing the same cache).
---
--- These are NOT the patterns in lib/signature_scanner/patterns.lua, and the
--- difference matters. That module's FrameLimiter signature covers +0x0C..+0x14
--- and +0x1A..+0x1E -- exactly the bytes the hook and the timestep NOP overwrite.
--- crashes.asi patches before MoonLoader is even loaded, so by the time anything
--- here scans, those bytes are already gone and the signature misses; that is why
--- fixes.lua's log said `via signature (known)` rather than a real match. The
--- patterns below wildcard every byte any of the four patches touches, so they
--- match a stock samp.dll and an already-patched one identically:
---
---   FrameLimiter    +0x00  51 56 57 8B F9        prologue        (never written)
---                   +0x05  E8 ?? ?? ?? ??        call GetTickCount
---                   +0x0A  8B F0                 mov esi, eax    (never written)
---                   +0x0C  ?? x9                 hook lands here
---                   +0x15  B8 00 00 80 3F        mov eax, 1.0f   (never written)
---                   +0x1A  ?? x5                 timestep store, NOPed
---                   +0x1F  A3 58 CB B7 00        ms_fTimeStepNonClipped store
---   FrameSleepStub  6A ??                        push 1 -> push 0, so wildcarded
---                   FF 15 ?? ?? ?? ??            call ds:[Sleep] (relocated slot)
---                   BA 80 1A 56 00 FF E2         mov edx, 0x561A80; jmp edx
---
--- Both verified as exactly 1 match in .text on all four builds, landing on the
--- same RVAs as the table above: R1 0x9D170/0x9D8F0, R3-1 0xA14E0/0xA1CB0,
--- R5 0xA1C10/0xA23E0, DL 0xA1A30/0xA2200.
+--[[
+    Signatures for the same two symbols, so an unlisted build is still
+    patched. Not lib/signature_scanner (a cache file and log of its own) and
+    not its patterns: its FrameLimiter signature covers the bytes the hook
+    and the NOP overwrite, which crashes.asi has already changed by the time
+    MoonLoader runs. These wildcard every patched byte, so stock and patched
+    DLLs match alike:
+
+      FrameLimiter    +0x00  51 56 57 8B F9        prologue        (never written)
+                      +0x05  E8 ?? ?? ?? ??        call GetTickCount
+                      +0x0A  8B F0                 mov esi, eax    (never written)
+                      +0x0C  ?? x9                 hook lands here
+                      +0x15  B8 00 00 80 3F        mov eax, 1.0f   (never written)
+                      +0x1A  ?? x5                 timestep store, NOPed
+                      +0x1F  A3 58 CB B7 00        ms_fTimeStepNonClipped store
+      FrameSleepStub  6A ??                        push 1 -> push 0, so wildcarded
+                      FF 15 ?? ?? ?? ??            call ds:[Sleep] (relocated slot)
+                      BA 80 1A 56 00 FF E2         mov edx, 0x561A80; jmp edx
+
+    Exactly one match in .text on all four builds, at the table's RVAs: R1
+    0x9D170/0x9D8F0, R3-1 0xA14E0/0xA1CB0, R5 0xA1C10/0xA23E0, DL
+    0xA1A30/0xA2200.
+]]
 local sampSignatures = {
     FrameLimiter = {
         pattern = '51 56 57 8B F9 E8 ?? ?? ?? ?? 8B F0 ?? ?? ?? ?? ?? ?? ?? ?? ?? ' ..
@@ -610,9 +500,8 @@ local sampSignatures = {
     },
 }
 
--- Where to scan, from the module's in-memory PE headers: read here, chosen by
--- autofps.pacing.ranges (`.text` only whenever there is one - the packed R1/R2
--- builds carry executable packer sections that can give a bogus second match).
+-- Where to scan, from the in-memory PE headers (autofps.pacing.ranges: `.text`
+-- only when present; the packed R1/R2 builds have executable packer sections).
 local function scanRanges(base)
     local ok, sections = pcall(function()
         local list = {}
@@ -639,9 +528,8 @@ local function scanRanges(base)
     return ok and pacingM.ranges(base, sections) or {}
 end
 
--- Returns the single match, or nil plus why. Two matches is treated as a failure
--- rather than "take the first": an ambiguous signature means the assumption these
--- patterns rest on no longer holds, and the offset table is the safer answer.
+-- The single match, or nil plus why: two matches means the patterns' assumption
+-- broke, and the offset table is safer.
 local function scanSamp(patternText)
     local base = getModuleHandle('samp.dll')
     if not base or base == 0 then return nil, 'samp.dll is not loaded' end
@@ -649,9 +537,8 @@ local function scanSamp(patternText)
     local bytes, fixed = pacingM.parsePattern(patternText)
     if not bytes or #bytes == 0 then return nil, 'malformed pattern' end
 
-    -- one pointer per section, indexed by offset (an absolute index on a
-    -- null-based pointer would wrap above 2 GB on 32-bit LuaJIT). A fault in
-    -- the middle of a section is caught here rather than taking the script down.
+    -- One pointer per section, indexed by offset (an absolute index on a
+    -- null-based pointer wraps above 2 GB on 32-bit LuaJIT); a fault is caught.
     local function view(section)
         local p = ffi.cast('uint8_t*', section.va)
         return function(i) return p[i] end
@@ -661,8 +548,8 @@ local function scanSamp(patternText)
     return found, why
 end
 
--- Resolve one samp.dll symbol: signature scan first, offset table second.
--- Returns va, how  --  or nil, nil, reason
+-- Resolve one samp.dll symbol: signature first, offset table second.
+-- -> va, how  |  nil, nil, reason
 local function resolveSamp(name)
     local base = getModuleHandle('samp.dll')
     if not base or base == 0 then return nil, nil, 'samp.dll is not loaded' end
@@ -677,9 +564,7 @@ local function resolveSamp(name)
         why = scanWhy
         if hit then
             local at = hit + sig.offset
-            -- Disagreement between a scan and a hand-measured offset is worth a
-            -- line in the log either way: one of the two is wrong, and knowing
-            -- which build it happened on is the whole diagnostic.
+            -- A scan and the table disagreeing is logged: one of them is wrong.
             if rva and (at - base) ~= rva then
                 log.warn("note: %s scanned to rva 0x%X but the table says 0x%X on SAMP %s -- using the scan", name, at - base, rva, tag)
             end
@@ -748,25 +633,22 @@ local function writeU32(p, at, value)
     p[at + 3] = bit.band(bit.rshift(value, 24), 0xFF)
 end
 
--- The dispatch stub, assembled by hand into a fresh RWX page. crashes brackets
--- its compare in pushad/popad; `cmp` writes no registers, so that is redundant
--- and this does without it. The flags it leaves behind are not redundant -- see
--- the note above the constants: the "on" path needs ZF clear when it reaches the
--- `jne` at +0x13, and this compare is what supplies it. popad does not restore
--- EFLAGS, so crashes leaves the same flags at the same place.
---
---   00  80 3D <0xBA6794> 00    cmp byte ptr ds:[frame limiter setting], 0
---   07  75 05                  jne +5
---   09  E9 <rel32>             jmp <function+0x15>   ; setting off, uncapped
---   0E  E9 <rel32>             jmp <function+0x11>   ; setting on, stock
---
--- The page is never freed. A MoonLoader reload re-runs this chunk but the hook
--- installed by the previous run is still live and still pointing into it, so
--- releasing it would leave a jmp into unmapped memory.
+--[[
+    The dispatch stub, hand-assembled into a fresh RWX page (no pushad/popad:
+    `cmp` writes no registers, and its flags are what the `jne` at +0x13
+    needs - see above):
+
+      00  80 3D <0xBA6794> 00    cmp byte ptr ds:[frame limiter setting], 0
+      07  75 05                  jne +5
+      09  E9 <rel32>             jmp <function+0x15>   ; setting off, uncapped
+      0E  E9 <rel32>             jmp <function+0x11>   ; setting on, stock
+
+    Never freed: after a MoonLoader reload the previous run's hook still
+    points into it.
+]]
 local function buildStrafeStub(offVa, onVa)
-    -- kernel32 is the handle this script already loaded for the timing calls;
-    -- ffi.C also resolves kernel32 exports on Windows, so it is the fallback for
-    -- the case where ffi.load failed and kernel32 is nil.
+    -- kernel32 from the timing calls, else ffi.C (which resolves kernel32 exports
+    -- on Windows).
     local lib = kernel32 or ffi.C
     local ok, page = pcall(lib.VirtualAlloc, nil, 4096,
                            MEM_COMMIT_RESERVE, PAGE_EXECUTE_READWRITE)
@@ -806,8 +688,8 @@ local function installJmp(at, target, length)
     return landed == (target % 0x100000000)
 end
 
--- The +0x182 sleep. Three states worth telling apart: stock (NOP it), crashes'
--- own 00/90 write (leave it, crashes owns this function), already NOPed.
+-- The +0x182 sleep: stock (NOP it), crashes' own 00/90 write (leave it), or
+-- already NOPed.
 local CRASHES_SLEEP_MARK = {0x00, 0xFF, 0x90}
 
 local function disableDefaultSleep(va)
@@ -843,8 +725,7 @@ local function disableFrameSleepStub()
         :format(at, at - getModuleHandle("samp.dll"), how)
 end
 
--- the patch reports: success, refusals and failures alike, so the level is
--- read from the words (akacross.log guess)
+-- The patch reports; their level is read from the words.
 local logPatches = log.scope('patches')
 local function afpsPrint(fmt, ...)
     logPatches.line(fmt:format(...))
@@ -863,9 +744,7 @@ local function removeSampFpsLimit()
         return false
     end
 
-    -- An old fixes.lua stubbed the entry with `ret`. If that already happened in
-    -- this session, put the original `push ecx` back before anything else looks
-    -- at the shape.
+    -- An old fixes.lua stubbed the entry with `ret`: restore `push ecx` first.
     if first == 0xC3 then
         memory.setuint8(va, 0x51, true)
         if readU8(va) ~= 0x51 then
@@ -875,14 +754,12 @@ local function removeSampFpsLimit()
         afpsPrint("un-stubbed the frame limiter entry at 0x%X (old ret patch)", va)
     end
 
-    -- Somebody already hooked +0x0C -- crashes.asi with `fpslimit 1`, or a
-    -- previous run of this script. Either way the dispatch is in place and a
-    -- second jmp over the first would strand the existing stub.
+    -- Already hooked at +0x0C (crashes.asi, or an earlier run): a second jmp would
+    -- strand the existing stub.
     local hookAt = va + FL_HOOK
     local hooked, hookByte = pcall(readU8, hookAt)
     if hooked and hookByte == 0xE9 then
-        -- uint32_t + number promotes to a Lua number in LuaJIT, so the sum can
-        -- exceed 32 bits; fold it back before printing an address.
+        -- uint32_t + number is a Lua number and can exceed 32 bits: folded back.
         local target = tonumber(ffi.cast("uint32_t*", hookAt + 1)[0] + hookAt + 5) % 0x100000000
         afpsPrint("SAMP frame cap: +0x%X is already hooked to 0x%X -- leaving it to whoever owns it",
             FL_HOOK, target)
@@ -895,8 +772,8 @@ local function removeSampFpsLimit()
         return true
     end
 
-    -- Do not write into the middle of a function on a build whose shape this has
-    -- never been checked against. All five sites are identical on R1/R3-1/R5/DL.
+    -- Never write into a function whose shape is unchecked; all five sites
+    -- match on R1/R3-1/R5/DL.
     for _, offset in ipairs(FL_SHAPE_ORDER) do
         local expected = FL_SHAPE[offset]
         if not bytesAre(va + offset, expected) then
@@ -917,15 +794,12 @@ local function removeSampFpsLimit()
         return false
     end
 
-    -- Only now is the timestep store safe to remove: the init arm is what runs
-    -- every frame from here on.
+    -- Safe now: the init arm runs every frame from here on.
     memory.fill(va + FL_TIMESTEP, 0x90, FL_TIMESTEP_LEN, true)
     local timestepOk = allNop(va + FL_TIMESTEP, FL_TIMESTEP_LEN)
 
-    -- fixes.lua up to 0.3.0 NOPed all three sleeps outright. Those writes survive
-    -- a MoonLoader reload, and they are on the path the Frame Limiter setting
-    -- still selects, so say so rather than quietly leaving the "on" side behaving
-    -- unlike stock. A game restart clears them.
+    -- An old fixes.lua NOPed all three sleeps; those writes survive a reload and
+    -- sit on the Frame Limiter ON path, so it is said (a restart clears them).
     if allNop(va + FL_SLEEP_MENU, FL_SLEEP_LEN) or allNop(va + FL_SLEEP_FPSLIM, FL_SLEEP_LEN) then
         afpsPrint("note: +0x%X/+0x%X are still NOPed from an earlier fixes.lua -- with the Frame Limiter option ON this session is not stock SAMP pacing; restart the game to clear it",
             FL_SLEEP_MENU, FL_SLEEP_FPSLIM)
@@ -943,36 +817,25 @@ local function removeSampFpsLimit()
     return timestepOk and sleepOk and stubSleepOk
 end
 
--- GTA's own frame delay. Separate throttle, separate binary: gta_sa.exe 0x53E920
--- is GTA's frame limiter and it is a busy-wait, not a sleep:
---
---   0x53E930  E8 <rel32>   call 0x561A80    ; elapsed ms  <- SA-MP splices its
---                                           ;   Sleep(1) stub over this call,
---                                           ;   which is FrameSleepStub above
---             ...
---   0x53E94A  83 F8 0E     cmp eax, 0xE     ; 14 ms
---   0x53E94D  72 E1        jb  0x53E930     ; spin
---             ...
---   0x53E963  A3 A8 2C B7  mov ds:0xB72CA8, eax
---   0x53E968  E8 <rel32>   call 0x561B10    ; CTimer::Update
---
--- Writing 0 over the imm8 makes it `cmp eax, 0`, so the `jb` is never taken and
--- the loop falls straight through to CTimer::Update. MTA calls this "remove 14ms
--- wait (was done every other frame for some reason)"; crashes carries the same
--- write as sampPatches.frameSleepOff2.
---
--- Earlier versions of this script wrote 1 here instead of 0, which left a ~1 ms
--- floor the limiter above had to work around. It is 0 now, which is the patch
--- everyone else ships.
---
--- Note this is the delay, not the option: GTA's in-game Frame Limiter setting
--- (0xBA6794) is what the SA-MP dispatch stub reads, and it is untouched.
--- SilentPatch reworks this same area, so the shape is checked rather than
--- assumed -- if it does not read `cmp eax, 0xE / jb`, nothing is written.
---
--- crashes pairs this with `*(BYTE*)0xBAB318 = 0`, which is MTA's DisableVSync
--- (it forces the D3D device reset that normally happens when the loading screen
--- ends). That is a display change rather than a timing one, so it is not here.
+--[[
+    GTA's own frame delay (gta_sa.exe 0x53E920), a busy-wait:
+
+      0x53E930  E8 <rel32>   call 0x561A80    ; elapsed ms  <- SA-MP splices its
+                                              ;   Sleep(1) stub over this call,
+                                              ;   which is FrameSleepStub above
+                ...
+      0x53E94A  83 F8 0E     cmp eax, 0xE     ; 14 ms
+      0x53E94D  72 E1        jb  0x53E930     ; spin
+                ...
+      0x53E963  A3 A8 2C B7  mov ds:0xB72CA8, eax
+      0x53E968  E8 <rel32>   call 0x561B10    ; CTimer::Update
+
+    0 over the imm8 makes it `cmp eax, 0`: the `jb` never fires (MTA's "remove
+    14ms wait"; crashes' frameSleepOff2). The Frame Limiter setting
+    (0xBA6794) is untouched. SilentPatch reworks this area, so the shape is
+    checked first. crashes' DisableVSync (0xBAB318 = 0) is a display change,
+    not done here.
+]]
 local GTA_FRAME_DELAY_CMP = 0x53E94A   -- cmp eax, 0xE
 local GTA_FRAME_DELAY_IMM = 0x53E94C   -- the 0xE itself
 local GTA_FRAME_DELAY_JB  = 0x53E94D   -- jb 0x53E930
@@ -1024,10 +887,8 @@ local defaults = {
         pos = {x = resX / 2, y = resY / 2},
     },
     limits = {
-        -- 501 is above the default maxFPS of 500, i.e. the slider's "No limit"
-        -- position. Getting into a vehicle is a second or two and it is the one
-        -- moment where the extra frames actually buy something, so it starts
-        -- uncapped; one drag turns that into a number like any other mode.
+        -- 501 is above maxFPS's default 500: "No limit". Getting in starts
+        -- uncapped (a second or two where the frames help).
         entering  = 501,
         ped       = 100,
         pedint    = 120,
@@ -1045,13 +906,9 @@ local defaults = {
 
 local autofps = deepCopy(defaults)
 
---[[
-    config/autofps/settings.json, the set every mod builds. The ranges are what
-    the sliders can set - a hand-edited file is clamped back inside them, and
-    the window is kept on THIS screen (a file written at 2560x1440 would park
-    it off-screen at 1280x720) - and the frame rates are whole numbers.
-]]
--- the release (akacross.updater), made below with the chat helper
+-- config/autofps/settings.json: a hand-edited file is clamped into the sliders'
+-- ranges, the window kept on THIS screen, the frame rates whole numbers.
+-- The release (akacross.updater), made below with the chat helper.
 local release
 local cfg = configM.open('autofps')
 cfg:register('settings', autofps, {schema = {version = 1,
@@ -1077,13 +934,9 @@ local function clampNumber(value, fallback, lo, hi)
     return value
 end
 
--- Rebuild the config *from the defaults' shape*, pulling across only values
--- that are present and of the right type. That prunes unknown keys, fills
--- missing ones, and makes it structurally impossible for a hand-edited or
--- truncated JSON file to leave a nil where the UI or the limiter reads a
--- number. It replaces the old handleConfigFile/ensureDefaults/checkForIssues/
--- isSparseArray chain, one of whose error paths concatenated an undefined
--- global (`section`) and so crashed while reporting a crash.
+-- Rebuild the config from the defaults' shape, taking only present values of the
+-- right type: unknown keys pruned, missing ones filled, never a nil where the UI
+-- or the limiter reads a number.
 local function sanitizeConfig(raw)
     local cfg = deepCopy(defaults)
     if type(raw) ~= "table" then return cfg end
@@ -1100,8 +953,8 @@ local function sanitizeConfig(raw)
     end
 
     local pos = type(raw.window) == "table" and type(raw.window.pos) == "table" and raw.window.pos or {}
-    -- clamped to the *current* resolution: a config written at 2560x1440 used
-    -- to park the window off-screen at 1280x720 with no way to drag it back
+    -- Clamped to the current resolution (a position saved at 2560x1440 would be
+    -- off-screen at 1280x720).
     cfg.window.pos.x = clampNumber(pos.x, defaults.window.pos.x, 0, resX)
     cfg.window.pos.y = clampNumber(pos.y, defaults.window.pos.y, 0, resY)
 
@@ -1136,9 +989,8 @@ end
 
 local function loadSettings()
     settingsLoaded = true
-    -- config/autofps.json was written by hand (encodeJson), which cjc cannot
-    -- read: decode it once, convert it through sanitizeConfig, keep it as
-    -- autofps.json.v1.bak.
+    -- The old hand-written config/autofps.json (cjc cannot read it): decoded
+    -- once, sanitized, kept as autofps.json.v1.bak.
     local legacy
     if not doesFileExist(cfg:path('settings')) and doesFileExist(Files.legacy) then
         local raw, err = readConfigFile(Files.legacy)
@@ -1190,11 +1042,8 @@ local sliderDefs = {
     {limitKey = "spraygun",   id = "##spray"},
 }
 
--- The whole point of this guard: every isChar*/getCar* opcode below takes a
--- handle, and feeding one an invalid handle is a game crash, not a Lua error.
--- The previous version snapshotted `ped = playerPed` once at script load - i.e.
--- before the game had necessarily produced a player - and then called opcodes
--- on it unconditionally, every frame, forever.
+-- Every isChar*/getCar* opcode below takes a handle, and an invalid handle
+-- crashes the game: the ped is checked live, every time.
 local function activePed()
     local handle = playerHandle
     local ped    = playerPed
@@ -1211,14 +1060,10 @@ local function vehicleModelOf(ped)
     return getCarModel(car)
 end
 
--- One pass, ordered so the cheapest disqualifying test runs first. The old
--- modeData table re-ran up to eleven closures per evaluation, each repeating
--- isCharOnFoot/isCharSwimming/getCurrentCharWeapon, and getModeName() ran the
--- entire set a second time every rendered frame purely to build a window title.
+-- One pass, the cheapest disqualifying test first.
 local function detectMode(ped)
-    -- What the game says the player is doing; the decision (and its order:
-    -- getting in first, a known two-wheeler before the car cap) is
-    -- autofps.pacing's.
+    -- What the game says the player is doing; the decision (getting in first, a
+    -- known two-wheeler before the car cap) is autofps.pacing's.
     local st = {entering = isCharGettingInToACar(ped)}
     if not st.entering then
         st.heli, st.plane, st.boat = isCharInAnyHeli(ped), isCharInAnyPlane(ped), isCharInAnyBoat(ped)
@@ -1234,20 +1079,16 @@ local currentModeKey  = nil
 local currentModeName = "Unknown"
 local currentLimit    = nil   -- resolved cap for currentModeKey, nil = uncapped
 
--- The single place the "above maxFPS means uncapped" convention is applied, so
--- the hold-last-value paths below cannot disagree with the live one (the old
--- getDesiredFrameRate returned a raw `lastLimit` that had bypassed this test).
+-- The one place "above maxFPS means uncapped" is applied.
 local function limitFor(key)
     return pacingM.limitFor(autofps.limits, autofps.settings.maxFPS, key)
 end
 
--- Returns the FPS cap for the current situation (or nil for "no limit") and the
--- mode key it came from. When the situation cannot be read - pause menu, no
--- player, an unrecognised state - the last known mode is held rather than
--- yanking the cap away mid-game.
+-- The FPS cap for the situation (nil: no limit) and its mode key. When the
+-- situation cannot be read (pause menu, no player, an unknown state) the last
+-- mode is held.
 local function desiredFrameRate()
-    -- Nothing should change while the pause menu is up, and the player ped is
-    -- not reliably queryable there either.
+    -- Nothing changes in the pause menu (and the ped is not queryable there).
     if isPauseMenuActive() then
         return limitFor(currentModeKey), currentModeKey
     end
@@ -1266,18 +1107,9 @@ end
 -- ---------------------------------------------------------------------------
 local new = imgui.new
 
---[[
-    Design size. NoResize, and the registry's sizer scales it by the resolution
-    factor and clamps it to the screen - so this is the 1080p size rather than a
-    pixel count that has to be right on every display. (It is no longer a drag
-    hit box either: akacross.window derives that from the window itself.)
-
-    624 was measured against this mod's OWN padding and item spacing. Moving to
-    akacross.style changed both slightly, which pushed the hint line under the
-    bottom edge - and with NoScrollbar set, "under the edge" means invisible
-    rather than reachable. Re-measured at 648, then +30 for the Limits /
-    Interface tab bar; the tab body is a child that scrolls on a short screen.
-]]
+-- The 1080p design size (NoResize; the registry scales and clamps it), measured
+-- with akacross.style's padding plus the tab bar; the tab body scrolls on a short
+-- screen (NoScrollbar would otherwise hide the hint line).
 local WINDOW_W, WINDOW_H = 470, 678
 
 local menu = {
@@ -1290,13 +1122,11 @@ local menu = {
     },
 }
 
--- The bind set (akacross.hotkeys): made before main() loads the config, so it
--- holds the shipped chords; `menu` adds the bindable Menu key (unbound).
+-- The bind set (akacross.hotkeys), made before main() loads the config; `menu`
+-- adds the (unbound) Menu key.
 local bindSet = hotkeysM.set{binds = Keybinds, menu = menu.settings.window, log = log}
 
--- Persistent widget buffers. The previous version called imgui.new.bool/int
--- inside the draw callback, allocating thirteen fresh cdata objects every
--- rendered frame purely to hand ImGui a value it already had.
+-- Persistent widget buffers (no cdata per frame).
 local ui = {
     enable = new.bool(defaults.settings.enable),
     lowCpu = new.bool(defaults.settings.lowCpu),
@@ -1309,8 +1139,8 @@ for _, def in ipairs(sliderDefs) do
     ui.limits[def.limitKey] = new.int(defaults.limits[def.limitKey])
 end
 
--- akacross.app, made with the settings window below; forward-declared because
--- the config sync asks it to re-bake when a load moves the UI scale.
+-- akacross.app, made with the settings window below; forward-declared for the
+-- config sync's re-bake.
 local app
 
 local function syncUiFromConfig()
@@ -1331,46 +1161,14 @@ end
 -- ---------------------------------------------------------------------------
 -- Theme
 -- ---------------------------------------------------------------------------
---[[
-    THE THEME IS akacross.style's NOW, AND THIS FILE NO LONGER CARRIES ONE.
-
-    What used to be here: a 0x12161D..0x3ACFDE palette, a 29-entry STYLE_COLORS
-    table, ten StyleVar floats, five StyleVar vec2s, and a pushStyle/popStyle
-    pair wrapped around Begin/End with a hand-counted pop. About 110 lines, and
-    every one of them a second copy of a decision lib/akacross/style.lua had
-    already made - this mod was simply the one the others were matched TO, so
-    the copy was the ORIGINAL rather than a fork. That is still two things to
-    keep in step.
-
-    apply() writes the LIVE ImGui style rather than pushing, so there is no
-    stack to unbalance and the pcall around the window body no longer has to be
-    threaded between a push and a pop. Per Lua state, so it restyles only what
-    this script draws.
-
-    The accent is the argument. Everything else - the greys, the rounding, the
-    padding, the frame heights - is shared, which is the entire point: autofps
-    stops being a look that the others chase and becomes one of them.
-
-    TWO accents, not one. apply() splits the role: the bright colour marks what
-    is LIVE (check marks, slider grabs, the section headings) and the dim one is
-    the resting FILL behind the large areas (headers, hovers, borders,
-    separators, selection). Handed only the first, apply() feeds it to both, and
-    every one of those large areas comes out as solid cyan. This mod is where
-    the two-colour palette came from - #1C6E78 is its own resting fill - so
-    passing one argument was the last mod in the folder getting its own look
-    wrong.
-]]
+-- akacross.style's, given this mod's accent pair: ACCENT for live marks (checks,
+-- grabs, headings), ACCENT_DIM (#1C6E78) for large resting fills. apply() writes
+-- the live style (no push/pop), per Lua state.
 local ACCENT = {0x3A / 255, 0xCF / 255, 0xDE / 255}          -- #3ACFDE
 local ACCENT_DIM = {0x1C / 255, 0x6E / 255, 0x78 / 255}      -- the resting fill, #1C6E78
 
---[[
-    The one colour the shared theme has no equivalent for: the fill behind the
-    row whose mode is live right now. It is not a widget colour, it is a
-    highlight painted straight onto the draw list, so it stays here - derived
-    from the accent above rather than written as a second literal.
-
-    Draw-list colours are packed 0xAABBGGRR, not the 0xAARRGGBB used elsewhere.
-]]
+-- The fill behind the live mode's row, painted on the draw list (0xAABBGGRR),
+-- derived from the accent.
 local COL_ROW = bit.bor(
     bit.lshift(math.floor(0.10 * 255 + 0.5), 24),
     bit.lshift(0xDE, 16), bit.lshift(0xCF, 8), 0x3A)
@@ -1378,10 +1176,8 @@ local COL_ROW = bit.bor(
 -- ---------------------------------------------------------------------------
 -- Icons and labels
 -- ---------------------------------------------------------------------------
--- fAwesome5 is optional and its TTF can be missing even when the module loads,
--- so every glyph goes through icon() and degrades to nothing rather than drawing
--- the font's fallback box. Icon strings are raw UTF-8 already; they must NOT be
--- passed through u8 (which converts FROM CP1251) or the bytes get mangled.
+-- Every glyph goes through icon(), which degrades to nothing without the font.
+-- Icon strings are UTF-8 already: never through u8 (which converts from CP1251).
 local function icon(name) return uiM.icon(name) end
 
 local MODE_ICONS = {
@@ -1392,15 +1188,8 @@ local MODE_ICONS = {
     boat = "SHIP",    swim = "SWIMMER",
 }
 
--- Rows in display order. The long slider captions ("FPS in helicopters") are
--- gone: the value now lives inside the slider and the row sits under a heading,
--- so a short noun is all the label has to carry.
--- Two groups, split on whether you are in something or not, rather than the
--- land/air/water split that came before. "Getting in" is what forced it: it
--- applies to every vehicle, so it belonged to all three of those groups or to
--- none of them, and a section of its own for a single row read as noise.
--- Swimming moves the other way for the same reason - it is a ped state like
--- the rest of ON FOOT, not a vehicle.
+-- Rows in display order, in two groups: on foot (swimming included) and in
+-- something (getting in applies to every vehicle).
 local SLIDER_GROUPS = {
     {title = "ON FOOT",  iconName = "WALKING",  keys = {"ped", "pedint", "swim", "snipergun", "spraygun"}},
     {title = "VEHICLES", iconName = "CAR_SIDE", keys = {"entering", "veh", "moto", "bike", "heli", "plane", "boat"}},
@@ -1417,8 +1206,8 @@ local ROW_LABELS = {
 local defByKey = {}
 for _, def in ipairs(sliderDefs) do defByKey[def.limitKey] = def end
 
--- Built once, on the first drawn frame rather than at load: icon() only knows
--- whether the glyph font made it in after OnInitialize has run.
+-- Built on the first drawn frame: icon() knows the glyphs only after
+-- OnInitialize.
 local labelsBuilt = false
 local RESET_LABEL, UNCAPPED_LABEL, HINT_LABEL, ENABLE_LABEL, LOWCPU_LABEL
 
@@ -1445,18 +1234,6 @@ local function buildLabels()
     end
 end
 
--- ---------------------------------------------------------------------------
--- Window dragging
--- ---------------------------------------------------------------------------
---[[
-    GONE - akacross.window does this.
-
-    What was here: a 35-line handleWindowDragging plus three upvalues of drag
-    state, a hit test against the pivot-corrected box, a clamp to the display,
-    and the SetNextWindowPos(Always vs FirstUseEver) dance at the call site that
-    had to know which of those two the drag was in. The registry's _placeWindow
-    has done all of it since it landed, for every other window in this folder.
-]]
 
 -- ---------------------------------------------------------------------------
 -- Chat helper
@@ -1469,35 +1246,10 @@ local function formattedAddChatMessage(message, color)
     sampAddChatMessage(("[%s] {%06x}%s"):format(shortName:upper(), color or clr.WHITE, message), clr.LIGHTBLUE)
 end
 
--- The release (akacross.updater): the offer-only update flow every mod shares -
--- the check, the offer, /afps update, the update window, the "updated from X"
--- notice. Its state is config/autofps/update.json; the UI half is akacross.update_ui.
--- The in-game changelog (META-4), newest first: /afps version and the
--- "updated to" notice read it. Player-facing lines only.
-local CHANGELOG = {
-    ["0.5.5"] = {
-        "Hides under open.mp's in-game server browser (F9) again with open.mp launcher 1.7, whose updated client it did not recognise.",
-    },
-    ["0.5.4"] = {
-        "Hidden while open.mp's in-game server browser (F9) is open, so nothing draws over it; it comes back when the browser closes.",
-    },
-    ["0.5.3"] = {
-        "A missing or damaged file is repaired from this version's own copy, never a newer one.",
-        "Settings moved to config/autofps/ (your old autofps.json is imported once).",
-        "Settings save themselves two seconds after you stop changing them, and when the game closes.",
-        "An Interface tab with the UI scale every akacross mod shares.",
-        "A Menu key you can bind to open this window (unbound by default).",
-        "Updates are offered, never installed on their own: Interface tab > Updates shows what an update would download, and /afps update installs it. Checking at startup is off by default.",
-        "Menus and on-screen panels redraw only when something changes or you use them, which leaves more frames for the game; /perf shows what every akacross mod costs per frame.",
-        "A key you have just bound no longer fires on the same press that bound it.",
-        "Closing the game no longer releases graphics objects into a device that is shutting down (a crash on exit).",
-        "At a large UI scale the labels are no longer cut off (\"Swimmin\", \"Sniper sc\"), and the window opens fully on screen instead of past its edge.",
-        "/afps version shows this list.",
-    },
-}
+-- The release (akacross.updater): config/autofps/update.json; the UI half is
+-- akacross.update_ui.
 
 release = updaterM.release{
-    changeLog = CHANGELOG,
     label = 'Auto FPS', mod = MOD_ID, repo = REPO_URL, version = scriptVersion,
     scriptPath = thisScriptRef.path, command = '/afps', log = log,
     say = function(t) formattedAddChatMessage(t) end,
@@ -1513,43 +1265,28 @@ local WINDOW_FLAGS = imgui.WindowFlags.NoCollapse
                    + imgui.WindowFlags.NoMove
                    + imgui.WindowFlags.NoScrollbar
 
--- The mode used to live in the window title, which meant rebuilding that string
--- whenever it changed and carrying a ### id so ImGui would not treat each new
--- title as a new window and reset its position. The header card shows the mode
--- now, so the title is a constant and that whole dance is gone.
--- thisScript().version can come back empty depending on how the host parsed the
--- header, and "Auto FPS  v" with nothing after it looks broken.
+-- A constant title (the header card shows the mode). thisScript().version can be
+-- empty, and "Auto FPS  v" looks broken.
 local WINDOW_TITLE = (scriptVersion and scriptVersion ~= "")
     and ("Auto FPS  v%s###AutoFPSSettings"):format(scriptVersion)
     or  "Auto FPS###AutoFPSSettings"
 
---[[
-    The same title WITHOUT the ### id, for the drawn bar.
-
-    The id exists so ImGui does not treat "Auto FPS v0.4.0" and "Auto FPS
-    v0.4.1" as two different windows and forget where the user put this one.
-    ImGui's own title bar splits the string there; a bar we draw ourselves is
-    handed `e.title() or name` and prints it, so without this the strip would
-    read "Auto FPS  v0.4.0###AutoFPSSettings".
-]]
+-- The title without its ### id (which keeps the window's identity across
+-- versions), for the drawn bar.
 local WINDOW_DISPLAY = WINDOW_TITLE:gsub('###.*$', '')
 
--- Design pixels at UI scale 1.0, scaled where they are used: raw, the label
--- column stayed 142 px while the text doubled at 2.0 ("Swimmin", "Sniper sc",
--- "Uncapped above" running into its box).
+-- Design pixels at UI scale 1.0, scaled where used.
 local LABEL_COL_W = 142   -- left column of a slider row (at least: it grows to the widest label)
 local MAXFPS_W    = 112
 
--- Reused every frame, so painting the card, the rules and the row highlight
--- allocates nothing. ImGui only reads these during the call.
+-- Reused every frame (ImGui reads them only during the call).
 local pA, pB      = imgui.ImVec2(0, 0), imgui.ImVec2(0, 0)
 local ruleSpan    = imgui.ImVec2(0, 1)
 local SPACER_SM   = imgui.ImVec2(0, 4)
 scaleM.onRebuild(function() SPACER_SM.y = scaleM.f(4) end)
 
--- The label column: the design width, or the widest row label plus a gap if
--- that is wider (a font, a language or the 6 px floor can all make it so).
--- Measured inside a frame, once per scale (CalcTextSize needs the atlas).
+-- The label column: the design width, or the widest row label plus a gap. Measured
+-- inside a frame, once per scale (CalcTextSize needs the atlas).
 local labelColW, labelColFor = nil, nil
 local function labelColumn()
     local v = scaleM.version()
@@ -1569,8 +1306,7 @@ local function rect(dl, x1, y1, x2, y2, col, rounding)
     dl:AddRectFilled(pA, pB, col, rounding or 0, 15)
 end
 
--- Cached: formatting these per frame would allocate on every one, and they only
--- change when the detected mode or the resolved cap does.
+-- Cached: they change only with the mode or the resolved cap.
 local modeText, modeTextFor = "Unknown", false
 local capText,  capTextFor  = "No limit", false
 
@@ -1587,8 +1323,7 @@ local function headerStrings()
     return modeText, capText
 end
 
--- The line under the mode name. Order matters: the most disabling reason wins,
--- so the user is told the one thing actually stopping the cap.
+-- The line under the mode name: the most disabling reason wins.
 local function statusLine()
     if not timerUsable             then return "No high-resolution timer, limiting is off" end
     if not autofps.settings.enable then return "Auto FPS is switched off" end
@@ -1596,15 +1331,9 @@ local function statusLine()
     return autofps.settings.lowCpu and "Sleeping between frames" or "Spinning between frames"
 end
 
---[[
-    The header card is akacross.style's, and the three strings are FUNCTIONS
-    because that is what it takes - it calls them once per frame and the
-    caching above means they cost a table lookup unless the mode or cap moved.
-
-    `status` in particular must return exactly ONE string with no format
-    specifiers in it: style.card feeds the result straight to imgui.TextDisabled,
-    which is printf.
-]]
+-- The header card (akacross.style.card) calls these every frame, so they return
+-- cached strings. `status` goes to imgui.TextDisabled (printf): one string, no
+-- format specifiers.
 local CARD = {
     title  = function() return (headerStrings()) end,
     right  = function() local _, cap = headerStrings() return cap end,
@@ -1629,8 +1358,7 @@ local function drawSliderRow(key, maxFPS, avail, sliderW)
 
     imgui.AlignTextToFramePadding()
     if live then
-        -- the live row's label in the accent, read off the live style so it
-        -- follows apply() instead of a second copy of the colour
+        -- The live row's label in the accent, read off the live style.
         imgui.TextColored(imgui.GetStyle().Colors[imgui.Col.CheckMark], def.rowLabel)
     else
         imgui.Text(def.rowLabel)
@@ -1669,14 +1397,10 @@ local function drawLimits()
 
     local resetSize = imgui.CalcTextSize(RESET_LABEL)
     imgui.SameLine()
-    -- scaled like every other metric in this panel: a raw 18 would stay 18
-    -- physical pixels while the button beside it grew with the UI factor
+    -- Scaled like every other metric here.
     imgui.SetCursorPosX(x0 + avail - resetSize.x - scaleM.f(18))
     if imgui.Button(RESET_LABEL) then
-        -- Window placement is deliberately preserved: SetNextWindowPos only
-        -- re-asserts while dragging, so resetting the stored position here would
-        -- leave the config and the window the user is looking at disagreeing
-        -- until the next drag. This button is about the FPS caps.
+        -- The window placement is kept: this button resets the FPS caps.
         local keptX, keptY = autofps.window.pos.x, autofps.window.pos.y
         mergeInto(autofps, deepCopy(defaults))
         autofps.window.pos.x, autofps.window.pos.y = keptX, keptY
@@ -1714,8 +1438,7 @@ local function drawLimits()
     imgui.TextDisabled(HINT_LABEL)
 end
 
--- The Interface tab every mod carries (akacross.interface): the menu scale
--- behind Apply/Revert, committed by the app before the next frame.
+-- The Interface tab (akacross.interface): the menu scale behind Apply/Revert.
 local INTERFACE_OPTS = {
     uiScale = ui.uiScale,
     onApply = function()
@@ -1753,9 +1476,8 @@ local function drawSettings()
     imgui.EndChild()
 end
 
--- One predicate for "this script is drawing right now", shared by the mimgui
--- subscription and by the cursor consumer below, so the two can never disagree
--- about whether a window is on screen.
+-- "This script is drawing now", for the mimgui subscription and the cursor
+-- consumer alike.
 local function frameActive()
     return not terminating and menu.initialized[0] and isSampLoaded() and isSampAvailable()
 end
@@ -1764,35 +1486,15 @@ local function settingsVisible()
     return frameActive() and menu.settings.window[0]
 end
 
--- Open/close is handled as an *edge on the window bool*, in one place, rather
--- than at each of the three sites that can flip it. The chat command, Escape
--- and ImGui's own titlebar X all just move the bool; this is what notices. The
--- X button in particular used to slip past both save paths entirely.
---[[
-    THE WINDOW IS ON akacross.window NOW.
-
-    The subscription below used to carry, inline: an Escape flag drained at the
-    top of the frame, an open/close edge detector, the drag call, both
-    SetNextWindowPos branches, SetNextWindowSize, and a Begin/End pair with the
-    body pcall'd between a style push and pop. The registry owns every one of
-    those, and owns them the same way for all nine windows in this folder.
-
-    The two things that are genuinely this mod's - "re-read the config when the
-    window opens" and "write it back when it closes" - are the onOpen/onClose
-    hooks, which the registry fires on the visibility EDGE. That is exactly what
-    the hand-rolled `windowWasOpen` comparison was doing, including for the
-    titlebar X that used to slip past both save paths.
-]]
--- The config stores the position as a plain {x, y} table (it is JSON), and the
--- registry wants an ImVec2 it can move. This is the bridge: the registry drags
--- the vector, and onClose copies it back out to the config that gets saved.
+-- The window is akacross.window's; this mod's part is onOpen (re-read the config)
+-- and onClose (write it back), on the visibility edge - whichever of the chat
+-- command, Escape or the titlebar X closed it.
+-- The config keeps the position as a plain {x, y} (JSON); the registry drags this
+-- ImVec2, and onClose copies it back.
 local settingsPos = imgui.ImVec2(defaults.window.pos.x, defaults.window.pos.y)
 
--- The UI half every mod shares (akacross.app): the boot and re-bake order, the
--- registry with the shared #1A2029 title bar, the frame (toasts, windows,
--- modals) and its cursor/layer wiring. `spawned` is relaxed for the same
--- reason autobind relaxes it: the menu is usable at the login screen, and the
--- `playing` guard already covers loading, cutscenes and no world.
+-- The shared UI half (akacross.app). `spawned` is relaxed: the menu works at the
+-- login screen, and `playing` covers loading, cutscenes and no world.
 app = appM.new{
     imgui = imgui, scale = scaleM, style = styleM, window = windowM, cursor = cursorM,
     notification = notification, fontAtlas = fontAtlasM, icons = uiM, imguiF = imguiF,
@@ -1811,8 +1513,7 @@ windows:add(WINDOW_TITLE, {
     pos = settingsPos,
     pivot = menu.settings.pivot,
     size = menu.settings.size,
-    -- NoTitleBar is how a window adopts the registry's bar; without it ImGui's
-    -- own strip is still underneath.
+    -- NoTitleBar: the registry's drawn bar.
     flags = WINDOW_FLAGS + imgui.WindowFlags.NoTitleBar,
     borderSize = new.float(1),
     dragging = new.bool(true),
@@ -1829,12 +1530,11 @@ windows:add(WINDOW_TITLE, {
     onOpen = function()
         settingsPos.x, settingsPos.y = autofps.window.pos.x, autofps.window.pos.y
         syncUiFromConfig()
-        -- akacross.cursor's own thread would pick this up on its next tick;
-        -- recomputing here means the pointer appears on THIS frame instead.
+        -- Recomputed now, so the pointer appears this frame.
         cursorM.update()
     end,
-    -- ...and hand the (possibly dragged) position back on the way out. The
-    -- caps are written by the controls themselves; the autosave persists both.
+    -- ...and the (possibly dragged) position handed back; the autosave persists
+    -- both.
     onClose = function()
         autofps.window.pos.x, autofps.window.pos.y = settingsPos.x, settingsPos.y
         cursorM.update()
@@ -1854,8 +1554,7 @@ updateUiM.attach(release, app)
 app:start()
 
 cursorM.register("autofps:settings", {
-    -- exactly the predicate that decides whether the window renders, so it can
-    -- never hold the cursor while invisible
+    -- The render predicate: never the cursor while invisible.
     condition = settingsVisible,
     cursor    = true,
     input     = true,
@@ -1865,15 +1564,9 @@ cursorM.register("autofps:settings", {
 -- ---------------------------------------------------------------------------
 -- Window messages
 -- ---------------------------------------------------------------------------
---[[
-    Escape closes the focused window, and akacross.window arbitrates that
-    across every script using it - which is why this is one delegating call
-    rather than the flag-and-drain pair it replaces. The registry consumes the
-    message itself and closes on the KEYUP edge; reg:render() runs escapeTick.
-]]
+-- Escape closes the focused window (akacross.window arbitrates across scripts).
 function onWindowMessage(msg, wparam, lparam)
-    -- An armed rebind takes the key first (Escape included: it cancels the
-    -- rebind rather than closing the menu).
+    -- An armed rebind takes the key first (Escape cancels it).
     if bindSet:message(msg, wparam) then return end
     windowM.escapeKey(msg, wparam, lparam)
 end
@@ -1881,19 +1574,16 @@ end
 -- ---------------------------------------------------------------------------
 -- Teardown
 -- ---------------------------------------------------------------------------
--- MoonLoader fires this for *every* script that unloads, so the identity check
--- is mandatory, against thisScriptRef like every mod.
+-- MoonLoader fires this for every unloading script: check the identity.
 function onScriptTerminate(terminated, quitGame)
     if terminated ~= thisScriptRef then return end
-    -- Close the exit gate first: everything below can yield or fault, and
-    -- the renderer must not still be drawing while it does.
+    -- Close the exit gate first.
     terminating = true
     pcall(cmdM.release, quitGame)   -- our chat commands; none while the game quits
 
     targetFrameMs = nil
     endHighResTimers()
-    -- Only what is pending, and only from a config that was read: unloading
-    -- before main() loaded it writes nothing. File I/O, safe on quit too.
+    -- Only what is pending, and only from a config that was read.
     if settingsLoaded then
         pcall(function() cfg:flush() end)
     end
@@ -1918,8 +1608,7 @@ local function tick()
         currentModeName = modeNames[modeKey] or modeKey
     end
 
-    -- The window reads this rather than re-deriving the cap itself, so the
-    -- header can never disagree with what the limiter is actually holding.
+    -- The window reads this, so the header matches what the limiter holds.
     currentLimit = fps
     applyLimit(fps)
 end
@@ -1941,10 +1630,8 @@ function main()
     while not isSampAvailable() do wait(100) end
     release:start()   -- the post-update notice, then the startup check when turned on
 
-    -- Deliberately after isSampAvailable(): samp.dll is fully mapped and settled
-    -- by then, so the signature scan reads the real code rather than racing the
-    -- loader. Nothing is paced before this point anyway - the limiter only
-    -- engages once tick() has run.
+    -- After isSampAvailable(): samp.dll is mapped and settled, so the scan reads
+    -- real code. Nothing is paced before tick() runs anyway.
     local cleared, clearErr = pcall(clearFramePacing)
     if not cleared then
         log.error("frame pacing patches failed: %s", tostring(clearErr))
@@ -1972,10 +1659,9 @@ function main()
     -- a config file the schema had to reset was backed up first; say where
     for _, note in ipairs(cfg:notes()) do formattedAddChatMessage(note, clr.YELLOW) end
 
-    -- The mode only has to be re-derived a few times a second (TICK_MS); the
-    -- loop itself runs every frame because a bind press lasts one. A pcall here
-    -- means a transient opcode failure reports itself instead of killing the
-    -- script.
+    -- The mode is re-derived a few times a second (TICK_MS); the loop runs every
+    -- frame (a bind press lasts one). pcall'd: a transient opcode failure reports
+    -- itself.
     local nextTick = 0
     while true do
         wait(0)

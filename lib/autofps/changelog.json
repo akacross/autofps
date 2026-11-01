@@ -1,0 +1,38 @@
+{
+    "entries": [
+        {
+            "version": "0.5.6",
+            "changes": [
+                "The akacross libraries it shares with the other akacross mods now update on their own, as Shared runtime in Interface > Updates: a fix to them no longer waits for a new version of this mod."
+            ]
+        },
+        {
+            "version": "0.5.5",
+            "changes": [
+                "Hides under open.mp's in-game server browser (F9) again with open.mp launcher 1.7, whose updated client it did not recognise."
+            ]
+        },
+        {
+            "version": "0.5.4",
+            "changes": [
+                "Hidden while open.mp's in-game server browser (F9) is open, so nothing draws over it; it comes back when the browser closes."
+            ]
+        },
+        {
+            "version": "0.5.3",
+            "changes": [
+                "A missing or damaged file is repaired from this version's own copy, never a newer one.",
+                "Settings moved to config/autofps/ (your old autofps.json is imported once).",
+                "Settings save themselves two seconds after you stop changing them, and when the game closes.",
+                "An Interface tab with the UI scale every akacross mod shares.",
+                "A Menu key you can bind to open this window (unbound by default).",
+                "Updates are offered, never installed on their own: Interface tab > Updates shows what an update would download, and /afps update installs it. Checking at startup is off by default.",
+                "Menus and on-screen panels redraw only when something changes or you use them, which leaves more frames for the game; /perf shows what every akacross mod costs per frame.",
+                "A key you have just bound no longer fires on the same press that bound it.",
+                "Closing the game no longer releases graphics objects into a device that is shutting down (a crash on exit).",
+                "At a large UI scale the labels are no longer cut off (\"Swimmin\", \"Sniper sc\"), and the window opens fully on screen instead of past its edge.",
+                "/afps version shows this list."
+            ]
+        }
+    ]
+}

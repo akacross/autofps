@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: GPL-3.0-or-later
 script_name("autofps")
 script_description("Per-activity FPS limiter: separate caps for on foot, driving, flying, boating, swimming and aiming.")
-script_version("0.5.6")
+script_version("0.5.7")
 script_authors("akacross")
 script_url("https://gitlab.com/akacross/autofps")
 
@@ -1567,7 +1567,7 @@ cursorM.register("autofps:settings", {
 -- Escape closes the focused window (akacross.window arbitrates across scripts).
 function onWindowMessage(msg, wparam, lparam)
     -- An armed rebind takes the key first (Escape cancels it).
-    if bindSet:message(msg, wparam) then return end
+    if bindSet:message(msg, wparam, lparam) then return end
     windowM.escapeKey(msg, wparam, lparam)
 end
 

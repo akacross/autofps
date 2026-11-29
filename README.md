@@ -33,7 +33,7 @@ and the slider reads `No limit` instead of a number.
 
 ## Install
 
-Grab the zip from [Releases](https://gitlab.com/akacross/autofps/-/releases) and
+Grab the zip from [Releases](https://github.com/akacross/autofps/releases) and
 extract it over your `moonloader/` folder. The archive is laid out to match, so
 every file lands where it belongs:
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.8
+
+autofps now updates from akacross's own server. It behaves as before.
+
+- **Updates and repairs come from updates.akacross.com** instead of GitLab, which kept refusing players with rate limits. If that server is down, the same files come from this GitHub repository.
+- **Built on shared runtime 1.4.0**, which brings that fallback to every akacross mod.
+- **Manifest.** Every file is pinned to v0.5.8 and the runtime files to runtime v1.4.0, with hashes, so a modified or missing file is repaired from the release.
+
 ## 0.5.5
 
 Shared-runtime catch-up: autofps stays out of the way of open.mp launcher 1.7's in-game server browser too.

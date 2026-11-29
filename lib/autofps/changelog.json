@@ -1,6 +1,12 @@
 {
     "entries": [
         {
+            "version": "0.5.8",
+            "changes": [
+                "Updates and repairs now come from updates.akacross.com, with GitHub as the fallback when it is down; GitLab is no longer used. Built on shared runtime 1.4.0."
+            ]
+        },
+        {
             "version": "0.5.7",
             "changes": [
                 "Left and right Shift, Ctrl and Alt are separate keys: a bind set on one side no longer fires on the other."

@@ -53,7 +53,7 @@ your copy - see [THIRD-PARTY.md](THIRD-PARTY.md).
 
 Then type `/afps` in game to open the settings window. Escape closes it.
 
-**Requires** MoonLoader 0.26+ and SAMPFUNCS.
+**Requires** MoonLoader 0.26+ and SAMPFUNCS + CLEO or moonsamp.
 
 ### Dependencies
 

@@ -131,7 +131,9 @@ local function bootstrapDeps()
     fetch(url, path, function(file) return loadfile(file) ~= nil end)
     return true
 end
-if bootstrapDeps() then
+-- 64-bit (ReSAMP's MoonLoader): the releases it would fetch are 32-bit, and deps.lua is
+-- installed in lib64. bootstrapDeps itself stays the shared copy (entry_check).
+if not (jit and jit.arch == 'x64') and bootstrapDeps() then
     function main() wait(-1) end
     return
 end
@@ -869,6 +871,12 @@ end
 
 -- Both patches. Called once from main().
 local function clearFramePacing()
+    -- ReSAMP (64-bit) has none of these throttles: its own limiter is the in-game
+    -- Frame Limiter option, and off is uncapped.
+    if jit and jit.arch == 'x64' then
+        afpsPrint("64-bit: nothing to patch, uncapped while the in-game Frame Limiter option is OFF")
+        return
+    end
     removeSampFpsLimit()
     removeGtaFrameDelay()
 end

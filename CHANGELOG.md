@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.9
+
+autofps also runs in ReSAMP, the 64-bit game. On 32-bit it behaves as before.
+
+- **One release for both games.** The 64-bit files are downloaded and repaired in ReSAMP, the 32-bit files in the normal game.
+- **ReSAMP has no frame limits to patch**: the frame rate is uncapped while the in-game Frame Limiter option is off.
+- **Built on shared runtime 1.5.0.**
+
 ## 0.5.8
 
 autofps now updates from akacross's own server. It behaves as before.

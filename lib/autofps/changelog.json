@@ -1,6 +1,14 @@
 {
     "entries": [
         {
+            "version": "0.5.9",
+            "changes": [
+                "Also runs in ReSAMP, the 64-bit game, from the same release: the 64-bit files are downloaded and repaired there, the 32-bit files here. Nothing changes on 32-bit.",
+                "In ReSAMP autofps has no frame limits to patch: the frame rate is uncapped while the in-game Frame Limiter option is off.",
+                "Built on shared runtime 1.5.0."
+            ]
+        },
+        {
             "version": "0.5.8",
             "changes": [
                 "Updates and repairs now come from updates.akacross.com, with GitHub as the fallback when it is down; GitLab is no longer used. Built on shared runtime 1.4.0."

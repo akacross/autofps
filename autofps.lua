@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: GPL-3.0-or-later
 script_name("autofps")
 script_description("Per-activity FPS limiter: separate caps for on foot, driving, flying, boating, swimming and aiming.")
-script_version("0.5.8")
+script_version("0.5.9")
 script_authors("akacross")
 script_url("https://github.com/akacross/autofps")
 
